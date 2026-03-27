@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "project-image-vision": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "${workspaceFolder}/.cursor/tools/project-image-vision/start.js"
+      ],
+      "env": {
+        "WORKSPACE_ROOT": "${workspaceFolder}",
+        "OPENAI_BASE_URL": "http://${OPENAI_BASE_URL}",
+        "OPENAI_API_KEY": "你的 openai api key",
+        "OPENAI_MODEL": "gpt5.4-xhigh",
+        "OPENAI_PROMPT": "请识别这张图片，并用中文描述主要内容。"
+      }
+    }
+  }
+}

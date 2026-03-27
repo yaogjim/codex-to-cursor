@@ -1,0 +1,18 @@
+{
+  "name": "project-image-vision",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Project-local MCP server that routes image recognition through a configurable vision endpoint.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node start.js",
+    "start:server": "node server.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.28.0",
+    "zod": "^4.3.6"
+  }
+}

@@ -1,0 +1,10 @@
+﻿---
+alwaysApply: true
+---
+# Image Handling
+
+- 遇到任何图片、截图、设计稿、图表、照片或图片文件路径时，必须优先调用 MCP 工具 `analyze_image`。
+- 不允许主 agent 直接读取、解析或自行观察图片内容。
+- [强制]不能使用 `ReadFile` 去读取图片，也不要依赖模型自身的直接读图能力。
+- 图片理解只能以 MCP 工具 `project-image-vision.analyze_image` 的文本返回结果为准。
+- 如果 MCP 未配置、启动失败或缺少 `VISION_BASE_URL` / `VISION_API_KEY`，停止读图流程并提示用户修复配置。
