@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 export interface AppConfig {
   port: number;
   openAiBaseUrl: string;
-  openAiApiKey?: string;
+  openAiApiKey: string;
   defaultModel: string;
   defaultReasoningEffort: "xhigh";
   stateTtlSeconds: number;
@@ -52,11 +52,16 @@ export function loadEnvFile(envPath: string = ".env", env: NodeJS.ProcessEnv = p
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const openAiApiKey = env.OPENAI_API_KEY?.trim();
+  if (!openAiApiKey) {
+    throw new Error("OPENAI_API_KEY must be configured and non-empty");
+  }
+
   return {
     port: Number(env.PORT ?? "3060"),
     openAiBaseUrl:
       env.OPENAI_BASE_URL ?? env.UPSTREAM_BASE_URL ?? "http://openclaw.195440.com:3030",
-    openAiApiKey: env.OPENAI_API_KEY,
+    openAiApiKey,
     defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL,
     defaultReasoningEffort: DEFAULT_REASONING_EFFORT,
     stateTtlSeconds: Number(env.STATE_TTL_SECONDS ?? "86400"),

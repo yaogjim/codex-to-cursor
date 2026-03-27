@@ -28,7 +28,7 @@
 
 - **监听端口**：`3060`（可用环境变量修改）
 - **上游地址**：`OPENAI_BASE_URL` 或 `UPSTREAM_BASE_URL`（未设置时保留代码内默认示例地址，**部署请务必改成你的 Sub2API 或 Codex 网关地址**）
-- **鉴权**：若请求带有 `Authorization` 头则原样转发；否则使用环境变量 `OPENAI_API_KEY`
+- **鉴权**：`POST /v1/responses` 与 `POST /v1/chat/completions` 都必须携带 `Authorization: Bearer <OPENAI_API_KEY>`；缺失、格式错误或与本地配置不一致时会直接返回 `401`
 - **上游 User-Agent**：默认使用 `codex-tui` 样式 UA，可通过 `UPSTREAM_USER_AGENT` 覆盖
 - **Wire API**：对外表现为 **responses**（健康检查 `GET /healthz` 会返回 `wire_api: "responses"`）
 - **状态**：`previous_response_id` 等多轮上下文依赖进程内内存；多实例部署时需保持单实例或使用外部状态方案（见 PM2 说明）
@@ -38,7 +38,7 @@
 ```bash
 npm install
 cp .env.example .env
-# 编辑 .env：填写上游 Sub2API/Codex 的地址与密钥
+# 编辑 .env：填写上游 Sub2API/Codex 的地址与密钥，并在 Cursor 端配置相同的 API Key
 npm run build
 npm run start
 ```
@@ -50,7 +50,7 @@ npm run start
 | `PORT` | 本服务监听端口，默认 `3060` |
 | `OPENAI_BASE_URL` | 上游 OpenAI 兼容根地址（与 Sub2API 文档中的服务地址一致，**不要**带路径后缀如 `/v1`） |
 | `UPSTREAM_BASE_URL` | 与 `OPENAI_BASE_URL` 二选一，后者优先 |
-| `OPENAI_API_KEY` | 上游 API Key；请求未带 `Authorization` 时使用 |
+| `OPENAI_API_KEY` | 必填；客户端访问本代理时必须携带与该值完全一致的 Bearer token，代理校验通过后会将其转发到上游 |
 | `DEFAULT_MODEL` | 默认模型名称；请求未显式传入 `model` 时使用，默认 `gpt-5.4` |
 | `STATE_TTL_SECONDS` | 内存中对话状态保留时间，默认 `86400` |
 | `BODY_LIMIT_MB` | 单个请求体大小上限，默认 `20` |
@@ -59,7 +59,11 @@ npm run start
 
 ## Cursor 侧配置思路
 
-将 Cursor 的 OpenAI 兼容 **Base URL** 设为本服务地址，**这里要带上 `/v1`**（例如 `http://127.0.0.1:3060/v1`），并配置与 Sub2API 一致的 **API Key**（或通过请求头由本服务转发）。可直接理解为：**Cursor 侧填的是本服务的接口前缀，所以要写成带 `/v1` 的地址；上游 `OPENAI_BASE_URL` / `UPSTREAM_BASE_URL` 则仍然不要带 `/v1`。**
+将 Cursor 的 OpenAI 兼容 **Base URL** 设为本服务地址，**这里要带上 `/v1`**（例如 `http://127.0.0.1:3060/v1`），并在 Cursor 的 **API Key** 中填写与服务端 `.env` 里 `OPENAI_API_KEY` **完全一致** 的值。可直接理解为：**Cursor 侧填的是本服务的接口前缀，所以要写成带 `/v1` 的地址；上游 `OPENAI_BASE_URL` / `UPSTREAM_BASE_URL` 则仍然不要带 `/v1`。**
+
+如果 Cursor 未填写 API Key、填写的不是 `Bearer` 令牌，或其值与服务端 `OPENAI_API_KEY` 不一致，本服务会直接返回 `401`，不会再使用服务端密钥代为放行。
+
+如果你的服务部署在公网，这一改动的目的就是把 `OPENAI_API_KEY` 变成代理的共享访问令牌：只有知道并携带该 Bearer token 的客户端，才能通过本代理继续消耗上游额度。
 
 若配置项中有 **Wire API / API 形态** 等选项，可按需选择 **Responses**（走 `POST /v1/responses`）或 **Chat Completions**（走 `POST /v1/chat/completions`）；本服务在 `/healthz` 中仍会报告 `wire_api: "responses"`，表示对 Responses 线路的适配能力。
 

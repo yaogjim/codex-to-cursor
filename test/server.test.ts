@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_UPSTREAM_USER_AGENT } from "../src/config";
+import { AppConfig, DEFAULT_UPSTREAM_USER_AGENT, loadConfig } from "../src/config";
 import { buildApp } from "../src/server";
 import { MemoryResponseStateStore } from "../src/store";
 
@@ -24,10 +24,48 @@ function getHeaderValue(headers: HeadersInit | undefined, key: string): string |
   return undefined;
 }
 
-test("applies default model and xhigh reasoning for /v1/responses", async () => {
+function createConfig(overrides: Partial<AppConfig> = {}): AppConfig {
+  return {
+    port: 3060,
+    openAiBaseUrl: "http://openclaw.195440.com:3030",
+    openAiApiKey: "test-key",
+    defaultModel: "gpt-5.4",
+    defaultReasoningEffort: "xhigh",
+    stateTtlSeconds: 86400,
+    bodyLimitBytes: 20 * 1024 * 1024,
+    upstreamUserAgent: DEFAULT_UPSTREAM_USER_AGENT,
+    logLevel: "silent",
+    ...overrides,
+  };
+}
+
+function buildTestApp(fetchImpl: typeof fetch, configOverrides: Partial<AppConfig> = {}) {
+  return buildApp({
+    config: createConfig(configOverrides),
+    store: new MemoryResponseStateStore(),
+    fetchImpl,
+  });
+}
+
+function withAuthorization(apiKey: string = "test-key") {
+  return {
+    authorization: `Bearer ${apiKey}`,
+  };
+}
+
+test("loadConfig requires OPENAI_API_KEY", () => {
+  assert.throws(
+    () => loadConfig({ PORT: "3060" } as NodeJS.ProcessEnv),
+    /OPENAI_API_KEY must be configured and non-empty/,
+  );
+});
+
+test("applies default model and xhigh reasoning for /v1/responses with valid authorization", async () => {
   const upstreamBodies: unknown[] = [];
+  const upstreamHeaders: Array<HeadersInit | undefined> = [];
   const fetchImpl: typeof fetch = async (_input, init) => {
     upstreamBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    upstreamHeaders.push(init?.headers);
     return new Response(
       JSON.stringify({
         id: "chatcmpl_defaults",
@@ -58,25 +96,12 @@ test("applies default model and xhigh reasoning for /v1/responses", async () => 
     );
   };
 
-  const app = buildApp({
-    config: {
-      port: 3060,
-      openAiBaseUrl: "http://openclaw.195440.com:3030",
-      openAiApiKey: "test-key",
-      defaultModel: "gpt-5.4",
-      defaultReasoningEffort: "xhigh",
-      stateTtlSeconds: 86400,
-      bodyLimitBytes: 20 * 1024 * 1024,
-      upstreamUserAgent: DEFAULT_UPSTREAM_USER_AGENT,
-      logLevel: "silent",
-    },
-    store: new MemoryResponseStateStore(),
-    fetchImpl,
-  });
+  const app = buildTestApp(fetchImpl);
 
   const response = await app.inject({
     method: "POST",
     url: "/v1/responses",
+    headers: withAuthorization(),
     payload: {
       input: "hello",
     },
@@ -89,14 +114,17 @@ test("applies default model and xhigh reasoning for /v1/responses", async () => 
   };
   assert.equal(upstream.model, "gpt-5.4");
   assert.equal(upstream.reasoning_effort, "xhigh");
+  assert.equal(getHeaderValue(upstreamHeaders[0], "authorization"), "Bearer test-key");
 
   await app.close();
 });
 
-test("applies default model and xhigh reasoning for native /v1/chat/completions", async () => {
+test("applies default model and xhigh reasoning for native /v1/chat/completions with valid authorization", async () => {
   const upstreamBodies: unknown[] = [];
+  const upstreamHeaders: Array<HeadersInit | undefined> = [];
   const fetchImpl: typeof fetch = async (_input, init) => {
     upstreamBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    upstreamHeaders.push(init?.headers);
     return new Response(
       JSON.stringify({
         id: "chatcmpl_native_defaults",
@@ -127,25 +155,12 @@ test("applies default model and xhigh reasoning for native /v1/chat/completions"
     );
   };
 
-  const app = buildApp({
-    config: {
-      port: 3060,
-      openAiBaseUrl: "http://openclaw.195440.com:3030",
-      openAiApiKey: "test-key",
-      defaultModel: "gpt-5.4",
-      defaultReasoningEffort: "xhigh",
-      stateTtlSeconds: 86400,
-      bodyLimitBytes: 20 * 1024 * 1024,
-      upstreamUserAgent: DEFAULT_UPSTREAM_USER_AGENT,
-      logLevel: "silent",
-    },
-    store: new MemoryResponseStateStore(),
-    fetchImpl,
-  });
+  const app = buildTestApp(fetchImpl);
 
   const response = await app.inject({
     method: "POST",
     url: "/v1/chat/completions",
+    headers: withAuthorization(),
     payload: {
       messages: [
         {
@@ -163,6 +178,97 @@ test("applies default model and xhigh reasoning for native /v1/chat/completions"
   };
   assert.equal(upstream.model, "gpt-5.4");
   assert.equal(upstream.reasoning_effort, "xhigh");
+  assert.equal(getHeaderValue(upstreamHeaders[0], "authorization"), "Bearer test-key");
+
+  await app.close();
+});
+
+test("rejects /v1/responses without authorization and does not call upstream", async () => {
+  let upstreamCallCount = 0;
+  const fetchImpl: typeof fetch = async () => {
+    upstreamCallCount += 1;
+    return new Response("{}", {
+      headers: {
+        "content-type": "application/json",
+      },
+    });
+  };
+
+  const app = buildTestApp(fetchImpl);
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/v1/responses",
+    payload: {
+      input: "hello",
+    },
+  });
+
+  assert.equal(response.statusCode, 401);
+  assert.equal(response.json().error.code, "missing_api_key");
+  assert.equal(upstreamCallCount, 0);
+
+  await app.close();
+});
+
+test("rejects /v1/responses when authorization token does not match configured API key", async () => {
+  let upstreamCallCount = 0;
+  const fetchImpl: typeof fetch = async () => {
+    upstreamCallCount += 1;
+    return new Response("{}", {
+      headers: {
+        "content-type": "application/json",
+      },
+    });
+  };
+
+  const app = buildTestApp(fetchImpl);
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/v1/responses",
+    headers: withAuthorization("wrong-key"),
+    payload: {
+      input: "hello",
+    },
+  });
+
+  assert.equal(response.statusCode, 401);
+  assert.equal(response.json().error.code, "invalid_api_key");
+  assert.equal(upstreamCallCount, 0);
+
+  await app.close();
+});
+
+test("rejects /v1/chat/completions without authorization and does not call upstream", async () => {
+  let upstreamCallCount = 0;
+  const fetchImpl: typeof fetch = async () => {
+    upstreamCallCount += 1;
+    return new Response("{}", {
+      headers: {
+        "content-type": "application/json",
+      },
+    });
+  };
+
+  const app = buildTestApp(fetchImpl);
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/v1/chat/completions",
+    payload: {
+      messages: [
+        {
+          role: "user",
+          content: "hello",
+        },
+      ],
+    },
+  });
+
+  assert.equal(response.statusCode, 401);
+  assert.equal(response.json().error.code, "missing_api_key");
+  assert.equal(upstreamCallCount, 0);
 
   await app.close();
 });
@@ -202,25 +308,12 @@ test("replays previous_response_id history without inheriting old instructions",
     );
   };
 
-  const app = buildApp({
-    config: {
-      port: 3060,
-      openAiBaseUrl: "http://openclaw.195440.com:3030",
-      openAiApiKey: "test-key",
-      defaultModel: "gpt-5.4",
-      defaultReasoningEffort: "xhigh",
-      stateTtlSeconds: 86400,
-      bodyLimitBytes: 20 * 1024 * 1024,
-      upstreamUserAgent: DEFAULT_UPSTREAM_USER_AGENT,
-      logLevel: "silent",
-    },
-    store: new MemoryResponseStateStore(),
-    fetchImpl,
-  });
+  const app = buildTestApp(fetchImpl);
 
   const first = await app.inject({
     method: "POST",
     url: "/v1/responses",
+    headers: withAuthorization(),
     payload: {
       model: "gpt-4.1",
       instructions: "old instructions",
@@ -235,6 +328,7 @@ test("replays previous_response_id history without inheriting old instructions",
   const second = await app.inject({
     method: "POST",
     url: "/v1/responses",
+    headers: withAuthorization(),
     payload: {
       model: "gpt-4.1",
       previous_response_id: firstBody.id,
@@ -301,25 +395,12 @@ test("translates responses-style input on /v1/chat/completions into upstream mes
     );
   };
 
-  const app = buildApp({
-    config: {
-      port: 3060,
-      openAiBaseUrl: "http://openclaw.195440.com:3030",
-      openAiApiKey: "test-key",
-      defaultModel: "gpt-5.4",
-      defaultReasoningEffort: "xhigh",
-      stateTtlSeconds: 86400,
-      bodyLimitBytes: 20 * 1024 * 1024,
-      upstreamUserAgent: DEFAULT_UPSTREAM_USER_AGENT,
-      logLevel: "silent",
-    },
-    store: new MemoryResponseStateStore(),
-    fetchImpl,
-  });
+  const app = buildTestApp(fetchImpl);
 
   const response = await app.inject({
     method: "POST",
     url: "/v1/chat/completions",
+    headers: withAuthorization(),
     payload: {
       model: "gpt-5.4",
       user: "abc",
@@ -351,6 +432,7 @@ test("translates responses-style input on /v1/chat/completions into upstream mes
   assert.equal(upstream.messages[1]?.role, "user");
   assert.equal(upstream.user, "abc");
   assert.equal("input" in upstream, false);
+  assert.equal(getHeaderValue(upstreamHeaders[0], "authorization"), "Bearer test-key");
   assert.equal(getHeaderValue(upstreamHeaders[0], "user-agent"), DEFAULT_UPSTREAM_USER_AGENT);
 
   await app.close();

@@ -4,7 +4,6 @@ import { ChatCompletionRequest } from "./types";
 
 export interface UpstreamClientOptions {
   baseUrl: string;
-  fallbackApiKey?: string;
   userAgent: string;
   fetchImpl?: typeof fetch;
   logger?: FastifyBaseLogger;
@@ -12,30 +11,30 @@ export interface UpstreamClientOptions {
 
 export class OpenAiUpstreamClient {
   private readonly baseUrl: string;
-  private readonly fallbackApiKey?: string;
   private readonly userAgent: string;
   private readonly fetchImpl: typeof fetch;
   private readonly logger?: FastifyBaseLogger;
 
   constructor(options: UpstreamClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
-    this.fallbackApiKey = options.fallbackApiKey;
     this.userAgent = options.userAgent;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.logger = options.logger;
   }
 
-  async createChatCompletion(
-    request: ChatCompletionRequest,
-    inboundAuthorization?: string,
-  ): Promise<Response> {
-    const authorization = resolveAuthorization(inboundAuthorization, this.fallbackApiKey);
+  async createChatCompletion(request: ChatCompletionRequest, authorization: string): Promise<Response> {
+    if (authorization.trim() === "") {
+      throw new ProxyError(500, "validated upstream authorization was empty", {
+        type: "server_error",
+        code: "proxy_internal_error",
+        param: "Authorization",
+      });
+    }
+
     this.logger?.debug(
       {
         upstreamUrl: `${this.baseUrl}/v1/chat/completions`,
-        usingInboundAuthorization: Boolean(
-          typeof inboundAuthorization === "string" && inboundAuthorization.trim() !== "",
-        ),
+        hasAuthorization: true,
         request: request,
       },
       "forwarding translated chat completion request upstream",
@@ -58,21 +57,4 @@ export class OpenAiUpstreamClient {
       });
     }
   }
-}
-
-export function resolveAuthorization(
-  inboundAuthorization?: string,
-  fallbackApiKey?: string,
-): string {
-  if (typeof inboundAuthorization === "string" && inboundAuthorization.trim() !== "") {
-    return inboundAuthorization;
-  }
-  if (fallbackApiKey) {
-    return `Bearer ${fallbackApiKey}`;
-  }
-  throw new ProxyError(401, "missing Authorization header and OPENAI_API_KEY fallback", {
-    type: "authentication_error",
-    code: "missing_api_key",
-    param: "Authorization",
-  });
 }

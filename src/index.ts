@@ -25,7 +25,7 @@ async function main(): Promise<void> {
     {
       port: config.port,
       upstreamBaseUrl: config.openAiBaseUrl,
-      hasFallbackApiKey: Boolean(config.openAiApiKey),
+      hasConfiguredApiKey: Boolean(config.openAiApiKey),
       bodyLimitBytes: config.bodyLimitBytes,
       upstreamUserAgent: config.upstreamUserAgent,
     },

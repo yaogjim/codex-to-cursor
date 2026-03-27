@@ -53,7 +53,6 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
 
   const upstream = new OpenAiUpstreamClient({
     baseUrl: options.config.openAiBaseUrl,
-    fallbackApiKey: options.config.openAiApiKey,
     userAgent: options.config.upstreamUserAgent,
     fetchImpl: options.fetchImpl,
     logger: app.log,
@@ -74,10 +73,15 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
         });
       }
 
+      const authorization = requireValidatedAuthorization(
+        request.headers.authorization,
+        options.config.openAiApiKey,
+      );
+
       request.log.info(
         {
           requestBody: request.body,
-          hasAuthorizationHeader: Boolean(request.headers.authorization),
+          hasAuthorizationHeader: true,
         },
         "received /v1/chat/completions passthrough request",
       );
@@ -90,7 +94,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       );
       const upstreamResponse = await upstream.createChatCompletion(
         translatedRequest.chatRequest,
-        request.headers.authorization,
+        authorization,
       );
 
       if (!upstreamResponse.ok) {
@@ -173,10 +177,14 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
   app.post("/v1/responses", async (request, reply) => {
     try {
       options.store.gc();
+      const authorization = requireValidatedAuthorization(
+        request.headers.authorization,
+        options.config.openAiApiKey,
+      );
       request.log.info(
         {
           requestBody: request.body,
-          hasAuthorizationHeader: Boolean(request.headers.authorization),
+          hasAuthorizationHeader: true,
         },
         "received /v1/responses request",
       );
@@ -221,7 +229,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       );
       const upstreamResponse = await upstream.createChatCompletion(
         chatRequest,
-        request.headers.authorization,
+        authorization,
       );
 
       if (!upstreamResponse.ok) {
@@ -343,6 +351,39 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
   });
 
   return app;
+}
+
+function requireValidatedAuthorization(
+  authorizationHeader: string | undefined,
+  expectedApiKey: string,
+): string {
+  if (typeof authorizationHeader !== "string" || authorizationHeader.trim() === "") {
+    throw new ProxyError(401, "missing Authorization header", {
+      type: "authentication_error",
+      code: "missing_api_key",
+      param: "Authorization",
+    });
+  }
+
+  const match = authorizationHeader.match(/^Bearer\s+(.+)$/i);
+  if (!match) {
+    throw new ProxyError(401, "Authorization header must use Bearer token", {
+      type: "authentication_error",
+      code: "invalid_api_key",
+      param: "Authorization",
+    });
+  }
+
+  const inboundToken = match[1]?.trim();
+  if (!inboundToken || inboundToken !== expectedApiKey) {
+    throw new ProxyError(401, "invalid API key", {
+      type: "authentication_error",
+      code: "invalid_api_key",
+      param: "Authorization",
+    });
+  }
+
+  return `Bearer ${expectedApiKey}`;
 }
 
 function resolveHistoryMessages(previousResponseId: string | null, store: ResponseStateStore) {
