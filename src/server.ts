@@ -85,6 +85,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       const translatedRequest = buildChatCompletionsCompatibleRequest(
         request.body,
         options.store,
+        options.config,
         request.log,
       );
       const upstreamResponse = await upstream.createChatCompletion(
@@ -180,7 +181,10 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
         "received /v1/responses request",
       );
 
-      const normalized = normalizeResponsesRequest(request.body);
+      const normalized = normalizeResponsesRequest(request.body, {
+        model: options.config.defaultModel,
+        reasoningEffort: options.config.defaultReasoningEffort,
+      });
       request.log.debug(
         {
           normalized: {
@@ -443,19 +447,23 @@ interface CompatibleChatRequestResult {
 function buildChatCompletionsCompatibleRequest(
   body: Record<string, unknown>,
   store: ResponseStateStore,
+  config: AppConfig,
   logger: FastifyBaseLogger,
 ): CompatibleChatRequestResult {
   if (Array.isArray(body.messages)) {
     logger.debug("detected native chat completions payload");
     return {
-      chatRequest: body as unknown as ChatCompletionRequest,
+      chatRequest: applyChatCompletionDefaults(body as unknown as ChatCompletionRequest, config),
       storeRecord: false,
     };
   }
 
   if ("input" in body) {
     const compatibleResponsesRequest = pickCompatibleResponsesFields(body);
-    const normalized = normalizeResponsesRequest(compatibleResponsesRequest);
+    const normalized = normalizeResponsesRequest(compatibleResponsesRequest, {
+      model: config.defaultModel,
+      reasoningEffort: config.defaultReasoningEffort,
+    });
     const historyMessages = resolveHistoryMessages(normalized.previousResponseId, store);
     const chatRequest = buildChatCompletionRequest(normalized, historyMessages);
     if (typeof body.user === "string") {
@@ -489,6 +497,17 @@ function buildChatCompletionsCompatibleRequest(
       param: "messages",
     },
   );
+}
+
+function applyChatCompletionDefaults(request: ChatCompletionRequest, config: AppConfig): ChatCompletionRequest {
+  return {
+    ...request,
+    model:
+      typeof request.model === "string" && request.model.trim() !== ""
+        ? request.model
+        : config.defaultModel,
+    reasoning_effort: request.reasoning_effort ?? config.defaultReasoningEffort,
+  };
 }
 
 function pickCompatibleResponsesFields(body: Record<string, unknown>): Record<string, unknown> {

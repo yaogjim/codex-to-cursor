@@ -51,6 +51,7 @@ npm run start
 | `OPENAI_BASE_URL` | 上游 OpenAI 兼容根地址（与 Sub2API 文档中的服务地址一致，**不要**带路径后缀如 `/v1`） |
 | `UPSTREAM_BASE_URL` | 与 `OPENAI_BASE_URL` 二选一，后者优先 |
 | `OPENAI_API_KEY` | 上游 API Key；请求未带 `Authorization` 时使用 |
+| `DEFAULT_MODEL` | 默认模型名称；请求未显式传入 `model` 时使用，默认 `gpt-5.4` |
 | `STATE_TTL_SECONDS` | 内存中对话状态保留时间，默认 `86400` |
 | `BODY_LIMIT_MB` | 单个请求体大小上限，默认 `20` |
 | `UPSTREAM_USER_AGENT` | 转发到上游时携带的 `User-Agent`，未设置时使用内置默认值 |
@@ -62,12 +63,9 @@ npm run start
 
 若配置项中有 **Wire API / API 形态** 等选项，可按需选择 **Responses**（走 `POST /v1/responses`）或 **Chat Completions**（走 `POST /v1/chat/completions`）；本服务在 `/healthz` 中仍会报告 `wire_api: "responses"`，表示对 Responses 线路的适配能力。
 
-若使用 **`gpt-5.4`**，可优先按下面的经验选择请求形式：
+若请求未显式传入 `model`，本服务默认使用 **`gpt-5.4`**；若未显式传入思考强度，则默认使用 **`xhigh`**。
 
-- **第一种：`/responses`**
-  兼容 Cursor 新版常见调用方式，但**可能存在不支持图片**的情况。
-- **第二种：`/v1/chat/completions`**
-  对 **`gpt-5.4`** 来说通常**支持图片输入**，但**可能存在限流**，实际可用性取决于你的上游网关与账号状态。
+推荐在 Cursor 中额外增加一个**自定义模型名称**，填写为 **`gpt 5.4`**（注：此处按展示名称书写，中间不加 `-`；实际默认模型 ID 仍为 `gpt-5.4`）。
 
 具体 UI 名称以 Cursor 版本为准；核心是：**客户端无论打上述哪条路径，最终都由本服务对接上游 Chat Completions**。
 
@@ -75,9 +73,7 @@ npm run start
 
 若你在 Cursor 中为图片理解额外接入了图片 MCP（例如项目内的 `project-image-vision`），请特别注意：
 
-- **可读取的图片来源**：仅限**当前项目目录中的图片文件**（例如仓库里的截图、设计稿、示意图等）。
-- **不支持的图片来源**：**直接粘贴到对话框中的图片**，不属于项目内文件路径，**不能**作为该图片 MCP 的读取输入。
-- **推荐用法**：先把图片保存到项目目录内，再在对话中引用该图片文件路径，让 MCP 按文件方式读取。
+- **可读取的图片来源**：仅限**本地路径的图片文件**（例如仓库里的截图、设计稿、示意图等）。
 - **行为约束**：图片内容应通过图片 MCP 读取与理解，不应绕过 MCP 直接读图。
 - **配置位置**：图片 MCP 的环境变量配置在 `.cursor/mcp.json`。
 

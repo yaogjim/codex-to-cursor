@@ -5,6 +5,8 @@ export interface AppConfig {
   port: number;
   openAiBaseUrl: string;
   openAiApiKey?: string;
+  defaultModel: string;
+  defaultReasoningEffort: "xhigh";
   stateTtlSeconds: number;
   bodyLimitBytes: number;
   upstreamUserAgent: string;
@@ -13,6 +15,8 @@ export interface AppConfig {
 
 export const DEFAULT_UPSTREAM_USER_AGENT =
   "codex-tui/0.115.0 (Ubuntu 24.4.0; x86_64) vscode/2.7.0-pre.96.patch.0 (codex-tui; 0.115.0)";
+export const DEFAULT_MODEL = "gpt-5.4";
+export const DEFAULT_REASONING_EFFORT = "xhigh" as const;
 
 export function loadEnvFile(envPath: string = ".env", env: NodeJS.ProcessEnv = process.env): void {
   const path = resolve(envPath);
@@ -53,6 +57,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     openAiBaseUrl:
       env.OPENAI_BASE_URL ?? env.UPSTREAM_BASE_URL ?? "http://openclaw.195440.com:3030",
     openAiApiKey: env.OPENAI_API_KEY,
+    defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL,
+    defaultReasoningEffort: DEFAULT_REASONING_EFFORT,
     stateTtlSeconds: Number(env.STATE_TTL_SECONDS ?? "86400"),
     bodyLimitBytes: Number(env.BODY_LIMIT_MB ?? "20") * 1024 * 1024,
     upstreamUserAgent: env.UPSTREAM_USER_AGENT ?? DEFAULT_UPSTREAM_USER_AGENT,

@@ -24,6 +24,149 @@ function getHeaderValue(headers: HeadersInit | undefined, key: string): string |
   return undefined;
 }
 
+test("applies default model and xhigh reasoning for /v1/responses", async () => {
+  const upstreamBodies: unknown[] = [];
+  const fetchImpl: typeof fetch = async (_input, init) => {
+    upstreamBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    return new Response(
+      JSON.stringify({
+        id: "chatcmpl_defaults",
+        object: "chat.completion",
+        created: 1,
+        model: "gpt-5.4",
+        choices: [
+          {
+            index: 0,
+            finish_reason: "stop",
+            message: {
+              role: "assistant",
+              content: "ok",
+            },
+          },
+        ],
+        usage: {
+          prompt_tokens: 10,
+          completion_tokens: 5,
+          total_tokens: 15,
+        },
+      }),
+      {
+        headers: {
+          "content-type": "application/json",
+        },
+      },
+    );
+  };
+
+  const app = buildApp({
+    config: {
+      port: 3060,
+      openAiBaseUrl: "http://openclaw.195440.com:3030",
+      openAiApiKey: "test-key",
+      defaultModel: "gpt-5.4",
+      defaultReasoningEffort: "xhigh",
+      stateTtlSeconds: 86400,
+      bodyLimitBytes: 20 * 1024 * 1024,
+      upstreamUserAgent: DEFAULT_UPSTREAM_USER_AGENT,
+      logLevel: "silent",
+    },
+    store: new MemoryResponseStateStore(),
+    fetchImpl,
+  });
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/v1/responses",
+    payload: {
+      input: "hello",
+    },
+  });
+
+  assert.equal(response.statusCode, 200);
+  const upstream = upstreamBodies[0] as {
+    model?: string;
+    reasoning_effort?: string;
+  };
+  assert.equal(upstream.model, "gpt-5.4");
+  assert.equal(upstream.reasoning_effort, "xhigh");
+
+  await app.close();
+});
+
+test("applies default model and xhigh reasoning for native /v1/chat/completions", async () => {
+  const upstreamBodies: unknown[] = [];
+  const fetchImpl: typeof fetch = async (_input, init) => {
+    upstreamBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    return new Response(
+      JSON.stringify({
+        id: "chatcmpl_native_defaults",
+        object: "chat.completion",
+        created: 1,
+        model: "gpt-5.4",
+        choices: [
+          {
+            index: 0,
+            finish_reason: "stop",
+            message: {
+              role: "assistant",
+              content: "ok",
+            },
+          },
+        ],
+        usage: {
+          prompt_tokens: 10,
+          completion_tokens: 5,
+          total_tokens: 15,
+        },
+      }),
+      {
+        headers: {
+          "content-type": "application/json",
+        },
+      },
+    );
+  };
+
+  const app = buildApp({
+    config: {
+      port: 3060,
+      openAiBaseUrl: "http://openclaw.195440.com:3030",
+      openAiApiKey: "test-key",
+      defaultModel: "gpt-5.4",
+      defaultReasoningEffort: "xhigh",
+      stateTtlSeconds: 86400,
+      bodyLimitBytes: 20 * 1024 * 1024,
+      upstreamUserAgent: DEFAULT_UPSTREAM_USER_AGENT,
+      logLevel: "silent",
+    },
+    store: new MemoryResponseStateStore(),
+    fetchImpl,
+  });
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/v1/chat/completions",
+    payload: {
+      messages: [
+        {
+          role: "user",
+          content: "hello",
+        },
+      ],
+    },
+  });
+
+  assert.equal(response.statusCode, 200);
+  const upstream = upstreamBodies[0] as {
+    model?: string;
+    reasoning_effort?: string;
+  };
+  assert.equal(upstream.model, "gpt-5.4");
+  assert.equal(upstream.reasoning_effort, "xhigh");
+
+  await app.close();
+});
+
 test("replays previous_response_id history without inheriting old instructions", async () => {
   const upstreamBodies: unknown[] = [];
   const fetchImpl: typeof fetch = async (_input, init) => {
@@ -64,6 +207,8 @@ test("replays previous_response_id history without inheriting old instructions",
       port: 3060,
       openAiBaseUrl: "http://openclaw.195440.com:3030",
       openAiApiKey: "test-key",
+      defaultModel: "gpt-5.4",
+      defaultReasoningEffort: "xhigh",
       stateTtlSeconds: 86400,
       bodyLimitBytes: 20 * 1024 * 1024,
       upstreamUserAgent: DEFAULT_UPSTREAM_USER_AGENT,
@@ -161,6 +306,8 @@ test("translates responses-style input on /v1/chat/completions into upstream mes
       port: 3060,
       openAiBaseUrl: "http://openclaw.195440.com:3030",
       openAiApiKey: "test-key",
+      defaultModel: "gpt-5.4",
+      defaultReasoningEffort: "xhigh",
       stateTtlSeconds: 86400,
       bodyLimitBytes: 20 * 1024 * 1024,
       upstreamUserAgent: DEFAULT_UPSTREAM_USER_AGENT,

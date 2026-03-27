@@ -52,7 +52,10 @@ const UNSUPPORTED_TOP_LEVEL_FIELDS = new Map<string, string>([
   ["modalities", "audio/image output modalities are not supported by this proxy"],
 ]);
 
-export function normalizeResponsesRequest(raw: unknown): NormalizedResponsesRequest {
+export function normalizeResponsesRequest(
+  raw: unknown,
+  defaults?: { model?: string; reasoningEffort?: "xhigh" },
+): NormalizedResponsesRequest {
   if (!isRecord(raw)) {
     throw invalidField("$", "request body must be a JSON object");
   }
@@ -69,7 +72,12 @@ export function normalizeResponsesRequest(raw: unknown): NormalizedResponsesRequ
     }
   }
 
-  if (typeof raw.model !== "string" || raw.model.trim() === "") {
+  if (raw.model !== undefined && (typeof raw.model !== "string" || raw.model.trim() === "")) {
+    throw invalidField("model", "model must be a non-empty string when provided");
+  }
+
+  const resolvedModel = typeof raw.model === "string" && raw.model.trim() !== "" ? raw.model : defaults?.model;
+  if (!resolvedModel) {
     throw invalidField("model", "model is required and must be a non-empty string");
   }
 
@@ -79,7 +87,7 @@ export function normalizeResponsesRequest(raw: unknown): NormalizedResponsesRequ
   const metadata = normalizeMetadata(raw.metadata);
   const textFormat = normalizeTextFormat(raw.text);
   const verbosity = normalizeVerbosity(raw.text);
-  const reasoningEffort = normalizeReasoningEffort(raw.reasoning);
+  const reasoningEffort = normalizeReasoningEffort(raw.reasoning) ?? defaults?.reasoningEffort;
 
   if (!inputMessages.length && !raw.previous_response_id && typeof raw.instructions !== "string") {
     throw invalidField(
@@ -90,7 +98,7 @@ export function normalizeResponsesRequest(raw: unknown): NormalizedResponsesRequ
 
   return {
     raw: raw as ResponsesRequest,
-    model: raw.model,
+    model: resolvedModel,
     instructions: normalizeOptionalString(raw.instructions, "instructions") ?? null,
     inputMessages,
     previousResponseId: normalizeNullableString(raw.previous_response_id, "previous_response_id"),
