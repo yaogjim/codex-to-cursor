@@ -60,7 +60,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   return {
     port: Number(env.PORT ?? "3060"),
     openAiBaseUrl:
-      env.OPENAI_BASE_URL ?? env.UPSTREAM_BASE_URL ?? "http://openclaw.195440.com:3030",
+      env.OPENAI_BASE_URL ?? env.UPSTREAM_BASE_URL ?? "http://127.0.0.1:3030",
     openAiApiKey,
     defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL,
     defaultReasoningEffort: DEFAULT_REASONING_EFFORT,

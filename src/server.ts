@@ -4,7 +4,7 @@ import { errorPayload, ProxyError } from "./errors";
 import { isProxyError, normalizeResponsesRequest } from "./normalize";
 import { OpenAiUpstreamClient } from "./openai";
 import { bridgeChatCompletionStream } from "./stream";
-import { ChatCompletionRequest, ResponseStateStore } from "./types";
+import { ChatCompletionRequest, ResponseStateStore, ServiceTier } from "./types";
 import { buildChatCompletionRequest, buildStoredRecord, translateChatCompletionResponse } from "./translate";
 
 export interface BuildAppOptions {
@@ -64,7 +64,58 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     upstream_base_url: options.config.openAiBaseUrl,
   }));
 
-  app.post("/v1/chat/completions", async (request, reply) => {
+  registerChatCompletionsRoute(app, options, upstream, "/v1");
+  registerChatCompletionsRoute(app, options, upstream, "/fast/v1", "priority");
+
+  app.setNotFoundHandler((request, reply) => {
+    request.log.warn(
+      {
+        method: request.method,
+        url: request.url,
+      },
+      "request hit unsupported route",
+    );
+    return reply.code(404).send({
+      error: {
+        message:
+          "unsupported route. this proxy exposes POST /v1/responses, POST /v1/chat/completions, POST /fast/v1/responses, POST /fast/v1/chat/completions, and GET /healthz.",
+        type: "invalid_request_error",
+        param: null,
+        code: "route_not_supported",
+      },
+    });
+  });
+
+  registerResponsesRoute(app, options, upstream, "/v1");
+  registerResponsesRoute(app, options, upstream, "/fast/v1", "priority");
+
+  app.setErrorHandler((error, _request, reply) => {
+    if (isProxyError(error)) {
+      reply.code(error.statusCode).send(errorPayload(error));
+      return;
+    }
+    const message = error instanceof Error ? error.message : "unexpected proxy error";
+    reply.code(500).send(
+      errorPayload(
+        new ProxyError(500, message, {
+          type: "server_error",
+          code: "proxy_internal_error",
+        }),
+      ),
+    );
+  });
+
+  return app;
+}
+
+function registerChatCompletionsRoute(
+  app: FastifyInstance,
+  options: BuildAppOptions,
+  upstream: OpenAiUpstreamClient,
+  prefix: "/v1" | "/fast/v1",
+  forceServiceTier?: ServiceTier,
+): void {
+  app.post(`${prefix}/chat/completions`, async (request, reply) => {
     try {
       if (!isRecord(request.body)) {
         throw new ProxyError(400, "request body must be a JSON object", {
@@ -82,8 +133,9 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
         {
           requestBody: request.body,
           hasAuthorizationHeader: true,
+          forceServiceTier: forceServiceTier ?? null,
         },
-        "received /v1/chat/completions passthrough request",
+        `received ${prefix}/chat/completions passthrough request`,
       );
 
       const translatedRequest = buildChatCompletionsCompatibleRequest(
@@ -92,8 +144,9 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
         options.config,
         request.log,
       );
+      const upstreamRequest = applyForcedServiceTier(translatedRequest.chatRequest, forceServiceTier);
       const upstreamResponse = await upstream.createChatCompletion(
-        translatedRequest.chatRequest,
+        upstreamRequest,
         authorization,
       );
 
@@ -154,27 +207,16 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       );
     }
   });
+}
 
-  app.setNotFoundHandler((request, reply) => {
-    request.log.warn(
-      {
-        method: request.method,
-        url: request.url,
-      },
-      "request hit unsupported route",
-    );
-    return reply.code(404).send({
-      error: {
-        message:
-          "unsupported route. this proxy exposes POST /v1/responses, POST /v1/chat/completions, and GET /healthz.",
-        type: "invalid_request_error",
-        param: null,
-        code: "route_not_supported",
-      },
-    });
-  });
-
-  app.post("/v1/responses", async (request, reply) => {
+function registerResponsesRoute(
+  app: FastifyInstance,
+  options: BuildAppOptions,
+  upstream: OpenAiUpstreamClient,
+  prefix: "/v1" | "/fast/v1",
+  forceServiceTier?: ServiceTier,
+): void {
+  app.post(`${prefix}/responses`, async (request, reply) => {
     try {
       options.store.gc();
       const authorization = requireValidatedAuthorization(
@@ -185,8 +227,9 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
         {
           requestBody: request.body,
           hasAuthorizationHeader: true,
+          forceServiceTier: forceServiceTier ?? null,
         },
-        "received /v1/responses request",
+        `received ${prefix}/responses request`,
       );
 
       const normalized = normalizeResponsesRequest(request.body, {
@@ -208,6 +251,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
             textFormat: normalized.textFormat,
             verbosity: normalized.verbosity,
             reasoningEffort: normalized.reasoningEffort,
+            forceServiceTier: forceServiceTier ?? null,
           },
         },
         "normalized responses request",
@@ -220,7 +264,10 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
         },
         "resolved replay history",
       );
-      const chatRequest = buildChatCompletionRequest(normalized, historyMessages);
+      const chatRequest = applyForcedServiceTier(
+        buildChatCompletionRequest(normalized, historyMessages),
+        forceServiceTier,
+      );
       request.log.debug(
         {
           translatedChatRequest: chatRequest,
@@ -333,24 +380,19 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
       );
     }
   });
+}
 
-  app.setErrorHandler((error, _request, reply) => {
-    if (isProxyError(error)) {
-      reply.code(error.statusCode).send(errorPayload(error));
-      return;
-    }
-    const message = error instanceof Error ? error.message : "unexpected proxy error";
-    reply.code(500).send(
-      errorPayload(
-        new ProxyError(500, message, {
-          type: "server_error",
-          code: "proxy_internal_error",
-        }),
-      ),
-    );
-  });
-
-  return app;
+function applyForcedServiceTier(
+  request: ChatCompletionRequest,
+  forceServiceTier?: ServiceTier,
+): ChatCompletionRequest {
+  if (!forceServiceTier) {
+    return request;
+  }
+  return {
+    ...request,
+    service_tier: forceServiceTier,
+  };
 }
 
 function requireValidatedAuthorization(

@@ -27,7 +27,7 @@ function getHeaderValue(headers: HeadersInit | undefined, key: string): string |
 function createConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return {
     port: 3060,
-    openAiBaseUrl: "http://openclaw.195440.com:3030",
+    openAiBaseUrl: "http://127.0.0.1:3030",
     openAiApiKey: "test-key",
     defaultModel: "gpt-5.4",
     defaultReasoningEffort: "xhigh",
@@ -111,9 +111,11 @@ test("applies default model and xhigh reasoning for /v1/responses with valid aut
   const upstream = upstreamBodies[0] as {
     model?: string;
     reasoning_effort?: string;
+    service_tier?: string;
   };
   assert.equal(upstream.model, "gpt-5.4");
   assert.equal(upstream.reasoning_effort, "xhigh");
+  assert.equal(upstream.service_tier, undefined);
   assert.equal(getHeaderValue(upstreamHeaders[0], "authorization"), "Bearer test-key");
 
   await app.close();
@@ -175,10 +177,134 @@ test("applies default model and xhigh reasoning for native /v1/chat/completions 
   const upstream = upstreamBodies[0] as {
     model?: string;
     reasoning_effort?: string;
+    service_tier?: string;
   };
   assert.equal(upstream.model, "gpt-5.4");
   assert.equal(upstream.reasoning_effort, "xhigh");
+  assert.equal(upstream.service_tier, undefined);
   assert.equal(getHeaderValue(upstreamHeaders[0], "authorization"), "Bearer test-key");
+
+  await app.close();
+});
+
+test("applies default model, xhigh reasoning, and priority tier for /fast/v1/responses", async () => {
+  const upstreamBodies: unknown[] = [];
+  const fetchImpl: typeof fetch = async (_input, init) => {
+    upstreamBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    return new Response(
+      JSON.stringify({
+        id: "chatcmpl_fast_defaults",
+        object: "chat.completion",
+        created: 1,
+        model: "gpt-5.4",
+        choices: [
+          {
+            index: 0,
+            finish_reason: "stop",
+            message: {
+              role: "assistant",
+              content: "ok",
+            },
+          },
+        ],
+        usage: {
+          prompt_tokens: 10,
+          completion_tokens: 5,
+          total_tokens: 15,
+        },
+      }),
+      {
+        headers: {
+          "content-type": "application/json",
+        },
+      },
+    );
+  };
+
+  const app = buildTestApp(fetchImpl);
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/fast/v1/responses",
+    headers: withAuthorization(),
+    payload: {
+      input: "hello",
+    },
+  });
+
+  assert.equal(response.statusCode, 200);
+  const upstream = upstreamBodies[0] as {
+    model?: string;
+    reasoning_effort?: string;
+    service_tier?: string;
+  };
+  assert.equal(upstream.model, "gpt-5.4");
+  assert.equal(upstream.reasoning_effort, "xhigh");
+  assert.equal(upstream.service_tier, "priority");
+
+  await app.close();
+});
+
+test("forces priority tier for native /fast/v1/chat/completions", async () => {
+  const upstreamBodies: unknown[] = [];
+  const fetchImpl: typeof fetch = async (_input, init) => {
+    upstreamBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    return new Response(
+      JSON.stringify({
+        id: "chatcmpl_fast_native",
+        object: "chat.completion",
+        created: 1,
+        model: "gpt-5.4",
+        choices: [
+          {
+            index: 0,
+            finish_reason: "stop",
+            message: {
+              role: "assistant",
+              content: "ok",
+            },
+          },
+        ],
+        usage: {
+          prompt_tokens: 10,
+          completion_tokens: 5,
+          total_tokens: 15,
+        },
+      }),
+      {
+        headers: {
+          "content-type": "application/json",
+        },
+      },
+    );
+  };
+
+  const app = buildTestApp(fetchImpl);
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/fast/v1/chat/completions",
+    headers: withAuthorization(),
+    payload: {
+      messages: [
+        {
+          role: "user",
+          content: "hello",
+        },
+      ],
+      service_tier: "flex",
+    },
+  });
+
+  assert.equal(response.statusCode, 200);
+  const upstream = upstreamBodies[0] as {
+    model?: string;
+    reasoning_effort?: string;
+    service_tier?: string;
+  };
+  assert.equal(upstream.model, "gpt-5.4");
+  assert.equal(upstream.reasoning_effort, "xhigh");
+  assert.equal(upstream.service_tier, "priority");
 
   await app.close();
 });
@@ -426,14 +552,107 @@ test("translates responses-style input on /v1/chat/completions into upstream mes
   const upstream = upstreamBodies[0] as {
     messages: Array<{ role: string; content: string }>;
     user?: string;
+    service_tier?: string;
   };
   assert.equal(Array.isArray(upstream.messages), true);
   assert.equal(upstream.messages[0]?.role, "system");
   assert.equal(upstream.messages[1]?.role, "user");
   assert.equal(upstream.user, "abc");
+  assert.equal(upstream.service_tier, undefined);
   assert.equal("input" in upstream, false);
   assert.equal(getHeaderValue(upstreamHeaders[0], "authorization"), "Bearer test-key");
   assert.equal(getHeaderValue(upstreamHeaders[0], "user-agent"), DEFAULT_UPSTREAM_USER_AGENT);
+
+  await app.close();
+});
+
+test("forces priority tier for responses-style input on /fast/v1/chat/completions", async () => {
+  const upstreamBodies: unknown[] = [];
+  const fetchImpl: typeof fetch = async (_input, init) => {
+    upstreamBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    return new Response(
+      JSON.stringify({
+        id: "chatcmpl_fast_compat",
+        object: "chat.completion",
+        created: 1,
+        model: "gpt-5.4",
+        choices: [
+          {
+            index: 0,
+            finish_reason: "stop",
+            message: {
+              role: "assistant",
+              content: "ok",
+            },
+          },
+        ],
+        usage: {
+          prompt_tokens: 10,
+          completion_tokens: 5,
+          total_tokens: 15,
+        },
+      }),
+      {
+        headers: {
+          "content-type": "application/json",
+        },
+      },
+    );
+  };
+
+  const app = buildTestApp(fetchImpl);
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/fast/v1/chat/completions",
+    headers: withAuthorization(),
+    payload: {
+      user: "abc",
+      input: [
+        {
+          role: "system",
+          content: "You are helpful.",
+        },
+        {
+          role: "user",
+          content: "Say ok.",
+        },
+      ],
+      service_tier: "flex",
+    },
+  });
+
+  assert.equal(response.statusCode, 200);
+  const upstream = upstreamBodies[0] as {
+    model?: string;
+    reasoning_effort?: string;
+    messages: Array<{ role: string; content: string }>;
+    user?: string;
+    service_tier?: string;
+  };
+  assert.equal(upstream.model, "gpt-5.4");
+  assert.equal(upstream.reasoning_effort, "xhigh");
+  assert.equal(upstream.messages[0]?.role, "system");
+  assert.equal(upstream.messages[1]?.role, "user");
+  assert.equal(upstream.user, "abc");
+  assert.equal(upstream.service_tier, "priority");
+  assert.equal("input" in upstream, false);
+
+  await app.close();
+});
+
+test("returns 404 guidance including fast routes", async () => {
+  const app = buildTestApp(async () => new Response("{}"));
+
+  const response = await app.inject({
+    method: "GET",
+    url: "/missing",
+  });
+
+  assert.equal(response.statusCode, 404);
+  assert.equal(response.json().error.code, "route_not_supported");
+  assert.match(response.json().error.message, /POST \/fast\/v1\/responses/);
+  assert.match(response.json().error.message, /POST \/fast\/v1\/chat\/completions/);
 
   await app.close();
 });

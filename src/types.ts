@@ -7,6 +7,7 @@ export type JsonValue =
   | { [key: string]: JsonValue };
 
 export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
+export type ServiceTier = "auto" | "flex" | "priority";
 
 export interface ResponsesRequest {
   model: string;
@@ -194,6 +195,7 @@ export interface ChatCompletionRequest {
   response_format?: ChatResponseFormat;
   verbosity?: "low" | "medium" | "high";
   reasoning_effort?: ReasoningEffort;
+  service_tier?: ServiceTier;
   metadata?: Record<string, string>;
   store?: boolean;
   stream?: boolean;
