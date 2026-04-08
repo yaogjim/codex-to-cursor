@@ -245,6 +245,201 @@ test("applies default model, xhigh reasoning, and priority tier for /fast/v1/res
   await app.close();
 });
 
+test("applies path default reasoning high without priority for /default/high/v1/responses", async () => {
+  const upstreamBodies: unknown[] = [];
+  const fetchImpl: typeof fetch = async (_input, init) => {
+    upstreamBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    return new Response(
+      JSON.stringify({
+        id: "chatcmpl_tier_effort_default",
+        object: "chat.completion",
+        created: 1,
+        model: "gpt-5.4",
+        choices: [
+          {
+            index: 0,
+            finish_reason: "stop",
+            message: {
+              role: "assistant",
+              content: "ok",
+            },
+          },
+        ],
+        usage: {
+          prompt_tokens: 10,
+          completion_tokens: 5,
+          total_tokens: 15,
+        },
+      }),
+      {
+        headers: {
+          "content-type": "application/json",
+        },
+      },
+    );
+  };
+
+  const app = buildTestApp(fetchImpl);
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/default/high/v1/responses",
+    headers: withAuthorization(),
+    payload: {
+      input: "hello",
+    },
+  });
+
+  assert.equal(response.statusCode, 200);
+  const upstream = upstreamBodies[0] as {
+    model?: string;
+    reasoning_effort?: string;
+    service_tier?: string;
+  };
+  assert.equal(upstream.reasoning_effort, "high");
+  assert.equal(upstream.service_tier, undefined);
+
+  await app.close();
+});
+
+test("applies path reasoning medium and priority for /fast/medium/v1/responses", async () => {
+  const upstreamBodies: unknown[] = [];
+  const fetchImpl: typeof fetch = async (_input, init) => {
+    upstreamBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    return new Response(
+      JSON.stringify({
+        id: "chatcmpl_tier_effort_fast",
+        object: "chat.completion",
+        created: 1,
+        model: "gpt-5.4",
+        choices: [
+          {
+            index: 0,
+            finish_reason: "stop",
+            message: {
+              role: "assistant",
+              content: "ok",
+            },
+          },
+        ],
+        usage: {
+          prompt_tokens: 10,
+          completion_tokens: 5,
+          total_tokens: 15,
+        },
+      }),
+      {
+        headers: {
+          "content-type": "application/json",
+        },
+      },
+    );
+  };
+
+  const app = buildTestApp(fetchImpl);
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/fast/medium/v1/responses",
+    headers: withAuthorization(),
+    payload: {
+      input: "hello",
+    },
+  });
+
+  assert.equal(response.statusCode, 200);
+  const upstream = upstreamBodies[0] as {
+    reasoning_effort?: string;
+    service_tier?: string;
+  };
+  assert.equal(upstream.reasoning_effort, "medium");
+  assert.equal(upstream.service_tier, "priority");
+
+  await app.close();
+});
+
+test("rejects invalid reasoning effort in /:tier/:effort/v1/responses path", async () => {
+  let upstreamCallCount = 0;
+  const fetchImpl: typeof fetch = async () => {
+    upstreamCallCount += 1;
+    return new Response("{}", { headers: { "content-type": "application/json" } });
+  };
+
+  const app = buildTestApp(fetchImpl);
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/fast/not_a_level/v1/responses",
+    headers: withAuthorization(),
+    payload: {
+      input: "hello",
+    },
+  });
+
+  assert.equal(response.statusCode, 400);
+  assert.equal(response.json().error.code, "invalid_request");
+  assert.equal(response.json().error.param, "routeEffort");
+  assert.equal(upstreamCallCount, 0);
+
+  await app.close();
+});
+
+test("applies path default reasoning for /normal/low/v1/chat/completions (normal alias)", async () => {
+  const upstreamBodies: unknown[] = [];
+  const fetchImpl: typeof fetch = async (_input, init) => {
+    upstreamBodies.push(JSON.parse(String(init?.body ?? "{}")));
+    return new Response(
+      JSON.stringify({
+        id: "chatcmpl_normal_alias",
+        object: "chat.completion",
+        created: 1,
+        model: "gpt-5.4",
+        choices: [
+          {
+            index: 0,
+            finish_reason: "stop",
+            message: {
+              role: "assistant",
+              content: "ok",
+            },
+          },
+        ],
+        usage: {
+          prompt_tokens: 10,
+          completion_tokens: 5,
+          total_tokens: 15,
+        },
+      }),
+      {
+        headers: {
+          "content-type": "application/json",
+        },
+      },
+    );
+  };
+
+  const app = buildTestApp(fetchImpl);
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/normal/low/v1/chat/completions",
+    headers: withAuthorization(),
+    payload: {
+      messages: [{ role: "user", content: "hello" }],
+    },
+  });
+
+  assert.equal(response.statusCode, 200);
+  const upstream = upstreamBodies[0] as {
+    reasoning_effort?: string;
+    service_tier?: string;
+  };
+  assert.equal(upstream.reasoning_effort, "low");
+  assert.equal(upstream.service_tier, undefined);
+
+  await app.close();
+});
+
 test("forces priority tier for native /fast/v1/chat/completions", async () => {
   const upstreamBodies: unknown[] = [];
   const fetchImpl: typeof fetch = async (_input, init) => {
@@ -653,6 +848,7 @@ test("returns 404 guidance including fast routes", async () => {
   assert.equal(response.json().error.code, "route_not_supported");
   assert.match(response.json().error.message, /POST \/fast\/v1\/responses/);
   assert.match(response.json().error.message, /POST \/fast\/v1\/chat\/completions/);
+  assert.match(response.json().error.message, /reasoning_effort/);
 
   await app.close();
 });

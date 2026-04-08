@@ -1,12 +1,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type { ReasoningEffort } from "./types";
 
 export interface AppConfig {
   port: number;
   openAiBaseUrl: string;
   openAiApiKey: string;
   defaultModel: string;
-  defaultReasoningEffort: "xhigh";
+  defaultReasoningEffort: ReasoningEffort;
   stateTtlSeconds: number;
   bodyLimitBytes: number;
   upstreamUserAgent: string;

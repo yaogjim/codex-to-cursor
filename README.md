@@ -10,7 +10,7 @@
    开源 AI API 网关，可把 Codex 等订阅统一成可访问的 OpenAI 兼容端点，便于拿到稳定的 **Base URL + API Key**。官方说明与部署方式见仓库 [README](https://github.com/Wei-Shaw/sub2api/blob/main/README.md)。
 
 2. **本仓库（codex-to-cursor）**  
-   监听本地或内网端口，接收 Cursor 发往 **`POST /v1/responses`**、**`POST /v1/chat/completions`**，以及可选的快速线路 **`POST /fast/v1/responses`**、**`POST /fast/v1/chat/completions`** 的请求：对 Responses 路径会翻译成上游 **`/v1/chat/completions`** 并把结果桥接回 Responses；对 Chat Completions 路径则做兼容后转发上游。`/fast/v1/*` 仅影响本代理入站行为，会在转发到上游前强制写入 `service_tier: "priority"`。
+   监听本地或内网端口，接收 Cursor 发往 **`POST /v1/responses`**、**`POST /v1/chat/completions`**，以及可选的快速线路 **`POST /fast/v1/responses`**、**`POST /fast/v1/chat/completions`** 的请求；还可使用组合前缀 **`POST /{fast|default|normal}/<reasoning_effort>/v1/responses`** 与对应的 **`.../chat/completions`**（见下文）。对 Responses 路径会翻译成上游 **`/v1/chat/completions`** 并把结果桥接回 Responses；对 Chat Completions 路径则做兼容后转发上游。`/fast/v1/*` 与路径中第一段为 `fast` 的组合前缀会在转发到上游前强制写入 `service_tier: "priority"`。
 
 3. **Cursor**  
    将 OpenAI 兼容 Base URL 指向本服务（见下文示例），在客户端里选用 **Responses** 或 **Chat Completions** 线路均可（视 Cursor 版本与设置项名称而定）。
@@ -20,7 +20,9 @@
     ├─ POST /v1/responses
     ├─ POST /v1/chat/completions
     ├─ POST /fast/v1/responses
-    └─ POST /fast/v1/chat/completions
+    ├─ POST /fast/v1/chat/completions
+    ├─ POST /default/high/v1/responses   （示例：普通线路 + 路径默认思考强度）
+    └─ POST /fast/high/v1/chat/completions （示例：快速线路 + 路径默认思考强度）
            │
            ▼
   codex-to-cursor ──POST /v1/chat/completions──► Sub2API / Codex 上游
@@ -30,7 +32,7 @@
 
 - **监听端口**：`3060`（可用环境变量修改）
 - **上游地址**：`OPENAI_BASE_URL` 或 `UPSTREAM_BASE_URL`（未设置时保留代码内默认示例地址，**部署请务必改成你的 Sub2API 或 Codex 网关地址**）
-- **鉴权**：`POST /v1/responses`、`POST /v1/chat/completions`、`POST /fast/v1/responses` 与 `POST /fast/v1/chat/completions` 都必须携带 `Authorization: Bearer <OPENAI_API_KEY>`；缺失、格式错误或与本地配置不一致时会直接返回 `401`
+- **鉴权**：上述所有对外 `POST` 路径（含 `/{fast|default|normal}/<reasoning_effort>/v1/...`）都必须携带 `Authorization: Bearer <OPENAI_API_KEY>`；缺失、格式错误或与本地配置不一致时会直接返回 `401`
 - **上游 User-Agent**：默认使用 `codex-tui` 样式 UA，可通过 `UPSTREAM_USER_AGENT` 覆盖
 - **Wire API**：对外表现为 **responses**（健康检查 `GET /healthz` 会返回 `wire_api: "responses"`）
 - **状态**：`previous_response_id` 等多轮上下文依赖进程内内存；多实例部署时需保持单实例或使用外部状态方案（见 PM2 说明）
@@ -65,6 +67,7 @@ npm run start
 
 - 普通线路使用带 `/v1` 的地址，例如 `http://127.0.0.1:3060/v1`
 - 快速线路使用带 `/fast/v1` 的地址，例如 `http://127.0.0.1:3060/fast/v1`
+- **组合前缀**（在 Base URL 中一次性选定线路与默认思考强度）：`http://127.0.0.1:3060/fast/high/v1` 或 `http://127.0.0.1:3060/default/xhigh/v1`。第一段为 `fast` 时等同快速线路（强制 `service_tier: "priority"`）；`default` 与 `normal` 等同普通线路（不强制 priority）。第二段为路径默认 `reasoning_effort`，取值为 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`。若请求体里已包含 `reasoning` / `reasoning_effort`，则以请求体为准。
 
 并在 Cursor 的 **API Key** 中填写与服务端 `.env` 里 `OPENAI_API_KEY` **完全一致** 的值。可直接理解为：**Cursor 侧填的是本服务的接口前缀，所以要写成带对应路径前缀的地址；上游 `OPENAI_BASE_URL` / `UPSTREAM_BASE_URL` 则仍然不要带 `/v1` 或 `/fast/v1`。**
 
@@ -72,7 +75,7 @@ npm run start
 
 如果你的服务部署在公网，这一改动的目的就是把 `OPENAI_API_KEY` 变成代理的共享访问令牌：只有知道并携带该 Bearer token 的客户端，才能通过本代理继续消耗上游额度。
 
-若配置项中有 **Wire API / API 形态** 等选项，可按需选择 **Responses**（走 `POST /v1/responses` 或 `POST /fast/v1/responses`）或 **Chat Completions**（走 `POST /v1/chat/completions` 或 `POST /fast/v1/chat/completions`）；本服务在 `/healthz` 中仍会报告 `wire_api: "responses"`，表示对 Responses 线路的适配能力。
+若配置项中有 **Wire API / API 形态** 等选项，可按需选择 **Responses** 或 **Chat Completions**（含 `/v1`、`/fast/v1` 与 `/{tier}/{effort}/v1` 等形式）；本服务在 `/healthz` 中仍会报告 `wire_api: "responses"`，表示对 Responses 线路的适配能力。
 
 若请求未显式传入 `model`，本服务默认使用 **`gpt-5.4`**；若未显式传入思考强度，则默认使用 **`xhigh`**。若使用 `/fast/v1` 前缀访问，则本服务还会在转发到上游前强制写入 **`service_tier: "priority"`**。
 
@@ -121,6 +124,8 @@ npm run start
 - `POST /v1/chat/completions` — 对部分 Chat Completions 请求做兼容处理后转发上游（便于调试或混合客户端）
 - `POST /fast/v1/responses` — 与 `/v1/responses` 相同，但会在转发前强制设置 `service_tier: "priority"`
 - `POST /fast/v1/chat/completions` — 与 `/v1/chat/completions` 相同，但会在转发前强制设置 `service_tier: "priority"`
+- `POST /{fast|default|normal}/<reasoning_effort>/v1/responses` — 行为同 `/v1` 或 `/fast/v1`（由第一段决定），并以路径中的 `<reasoning_effort>` 作为未在请求体中指定时的默认思考强度
+- `POST /{fast|default|normal}/<reasoning_effort>/v1/chat/completions` — 同上，针对 Chat Completions 入站
 
 其它路径会返回 `404` 说明。
 

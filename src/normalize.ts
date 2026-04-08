@@ -8,6 +8,7 @@ import {
   ChatToolCall,
   ChatToolChoice,
   NormalizedResponsesRequest,
+  ReasoningEffort,
   ResponseCustomTool,
   ResponseFunctionTool,
   ResponseMessageContentPart,
@@ -54,7 +55,7 @@ const UNSUPPORTED_TOP_LEVEL_FIELDS = new Map<string, string>([
 
 export function normalizeResponsesRequest(
   raw: unknown,
-  defaults?: { model?: string; reasoningEffort?: "xhigh" },
+  defaults?: { model?: string; reasoningEffort?: ReasoningEffort },
 ): NormalizedResponsesRequest {
   if (!isRecord(raw)) {
     throw invalidField("$", "request body must be a JSON object");

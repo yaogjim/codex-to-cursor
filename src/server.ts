@@ -4,7 +4,7 @@ import { errorPayload, ProxyError } from "./errors";
 import { isProxyError, normalizeResponsesRequest } from "./normalize";
 import { OpenAiUpstreamClient } from "./openai";
 import { bridgeChatCompletionStream } from "./stream";
-import { ChatCompletionRequest, ResponseStateStore, ServiceTier } from "./types";
+import { ChatCompletionRequest, ReasoningEffort, ResponseStateStore, ServiceTier } from "./types";
 import { buildChatCompletionRequest, buildStoredRecord, translateChatCompletionResponse } from "./translate";
 
 export interface BuildAppOptions {
@@ -66,6 +66,11 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
 
   registerChatCompletionsRoute(app, options, upstream, "/v1");
   registerChatCompletionsRoute(app, options, upstream, "/fast/v1", "priority");
+  registerTierEffortChatCompletionsRoutes(app, options, upstream);
+
+  registerResponsesRoute(app, options, upstream, "/v1");
+  registerResponsesRoute(app, options, upstream, "/fast/v1", "priority");
+  registerTierEffortResponsesRoutes(app, options, upstream);
 
   app.setNotFoundHandler((request, reply) => {
     request.log.warn(
@@ -78,16 +83,13 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     return reply.code(404).send({
       error: {
         message:
-          "unsupported route. this proxy exposes POST /v1/responses, POST /v1/chat/completions, POST /fast/v1/responses, POST /fast/v1/chat/completions, and GET /healthz.",
+          "unsupported route. this proxy exposes POST /v1/responses, POST /v1/chat/completions, POST /fast/v1/responses, POST /fast/v1/chat/completions, POST /{fast|default|normal}/<reasoning_effort>/v1/responses, POST /{fast|default|normal}/<reasoning_effort>/v1/chat/completions, and GET /healthz.",
         type: "invalid_request_error",
         param: null,
         code: "route_not_supported",
       },
     });
   });
-
-  registerResponsesRoute(app, options, upstream, "/v1");
-  registerResponsesRoute(app, options, upstream, "/fast/v1", "priority");
 
   app.setErrorHandler((error, _request, reply) => {
     if (isProxyError(error)) {
@@ -108,6 +110,85 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
   return app;
 }
 
+const REASONING_EFFORTS = new Set<ReasoningEffort>(["none", "minimal", "low", "medium", "high", "xhigh"]);
+
+function parseRouteTierAndEffort(
+  routeTier: string,
+  routeEffort: string,
+): { forceServiceTier?: ServiceTier; reasoningEffort: ReasoningEffort } {
+  const tier = routeTier.trim().toLowerCase();
+  const effortKey = routeEffort.trim().toLowerCase();
+
+  let forceServiceTier: ServiceTier | undefined;
+  if (tier === "fast") {
+    forceServiceTier = "priority";
+  } else if (tier === "default" || tier === "normal") {
+    forceServiceTier = undefined;
+  } else {
+    throw new ProxyError(
+      400,
+      `invalid route tier '${routeTier}'; first path segment must be 'fast', 'default', or 'normal'`,
+      {
+        code: "invalid_request",
+        param: "routeTier",
+      },
+    );
+  }
+
+  if (!REASONING_EFFORTS.has(effortKey as ReasoningEffort)) {
+    throw new ProxyError(
+      400,
+      `invalid reasoning effort '${routeEffort}' in path; must be one of: none, minimal, low, medium, high, xhigh`,
+      {
+        code: "invalid_request",
+        param: "routeEffort",
+      },
+    );
+  }
+
+  return { forceServiceTier, reasoningEffort: effortKey as ReasoningEffort };
+}
+
+function registerTierEffortChatCompletionsRoutes(
+  app: FastifyInstance,
+  options: BuildAppOptions,
+  upstream: OpenAiUpstreamClient,
+): void {
+  app.post("/:routeTier/:routeEffort/v1/chat/completions", async (request, reply) => {
+    const params = request.params as { routeTier: string; routeEffort: string };
+    const { forceServiceTier, reasoningEffort } = parseRouteTierAndEffort(params.routeTier, params.routeEffort);
+    return handleChatCompletions(
+      request,
+      reply,
+      options,
+      upstream,
+      `/${params.routeTier}/${params.routeEffort}/v1`,
+      forceServiceTier,
+      reasoningEffort,
+    );
+  });
+}
+
+function registerTierEffortResponsesRoutes(
+  app: FastifyInstance,
+  options: BuildAppOptions,
+  upstream: OpenAiUpstreamClient,
+): void {
+  app.post("/:routeTier/:routeEffort/v1/responses", async (request, reply) => {
+    const params = request.params as { routeTier: string; routeEffort: string };
+    const { forceServiceTier, reasoningEffort } = parseRouteTierAndEffort(params.routeTier, params.routeEffort);
+    return handleResponses(
+      request,
+      reply,
+      options,
+      upstream,
+      `/${params.routeTier}/${params.routeEffort}/v1`,
+      forceServiceTier,
+      reasoningEffort,
+    );
+  });
+}
+
 function registerChatCompletionsRoute(
   app: FastifyInstance,
   options: BuildAppOptions,
@@ -116,6 +197,20 @@ function registerChatCompletionsRoute(
   forceServiceTier?: ServiceTier,
 ): void {
   app.post(`${prefix}/chat/completions`, async (request, reply) => {
+    return handleChatCompletions(request, reply, options, upstream, prefix, forceServiceTier, undefined);
+  });
+}
+
+function handleChatCompletions(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  options: BuildAppOptions,
+  upstream: OpenAiUpstreamClient,
+  routeLabel: string,
+  forceServiceTier: ServiceTier | undefined,
+  routeDefaultReasoning: ReasoningEffort | undefined,
+): Promise<FastifyReply> {
+  return (async () => {
     try {
       if (!isRecord(request.body)) {
         throw new ProxyError(400, "request body must be a JSON object", {
@@ -134,8 +229,9 @@ function registerChatCompletionsRoute(
           requestBody: request.body,
           hasAuthorizationHeader: true,
           forceServiceTier: forceServiceTier ?? null,
+          routeDefaultReasoning: routeDefaultReasoning ?? null,
         },
-        `received ${prefix}/chat/completions passthrough request`,
+        `received ${routeLabel}/chat/completions passthrough request`,
       );
 
       const translatedRequest = buildChatCompletionsCompatibleRequest(
@@ -143,6 +239,7 @@ function registerChatCompletionsRoute(
         options.store,
         options.config,
         request.log,
+        routeDefaultReasoning,
       );
       const upstreamRequest = applyForcedServiceTier(translatedRequest.chatRequest, forceServiceTier);
       const upstreamResponse = await upstream.createChatCompletion(
@@ -206,7 +303,7 @@ function registerChatCompletionsRoute(
         ),
       );
     }
-  });
+  })();
 }
 
 function registerResponsesRoute(
@@ -217,24 +314,40 @@ function registerResponsesRoute(
   forceServiceTier?: ServiceTier,
 ): void {
   app.post(`${prefix}/responses`, async (request, reply) => {
+    return handleResponses(request, reply, options, upstream, prefix, forceServiceTier, undefined);
+  });
+}
+
+function handleResponses(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  options: BuildAppOptions,
+  upstream: OpenAiUpstreamClient,
+  routeLabel: string,
+  forceServiceTier: ServiceTier | undefined,
+  routeDefaultReasoning: ReasoningEffort | undefined,
+): Promise<FastifyReply> {
+  return (async () => {
     try {
       options.store.gc();
       const authorization = requireValidatedAuthorization(
         request.headers.authorization,
         options.config.openAiApiKey,
       );
+      const defaultReasoning = routeDefaultReasoning ?? options.config.defaultReasoningEffort;
       request.log.info(
         {
           requestBody: request.body,
           hasAuthorizationHeader: true,
           forceServiceTier: forceServiceTier ?? null,
+          routeDefaultReasoning: routeDefaultReasoning ?? null,
         },
-        `received ${prefix}/responses request`,
+        `received ${routeLabel}/responses request`,
       );
 
       const normalized = normalizeResponsesRequest(request.body, {
         model: options.config.defaultModel,
-        reasoningEffort: options.config.defaultReasoningEffort,
+        reasoningEffort: defaultReasoning,
       });
       request.log.debug(
         {
@@ -379,7 +492,7 @@ function registerResponsesRoute(
         ),
       );
     }
-  });
+  })();
 }
 
 function applyForcedServiceTier(
@@ -532,11 +645,13 @@ function buildChatCompletionsCompatibleRequest(
   store: ResponseStateStore,
   config: AppConfig,
   logger: FastifyBaseLogger,
+  routeDefaultReasoning?: ReasoningEffort,
 ): CompatibleChatRequestResult {
+  const defaultReasoning = routeDefaultReasoning ?? config.defaultReasoningEffort;
   if (Array.isArray(body.messages)) {
     logger.debug("detected native chat completions payload");
     return {
-      chatRequest: applyChatCompletionDefaults(body as unknown as ChatCompletionRequest, config),
+      chatRequest: applyChatCompletionDefaults(body as unknown as ChatCompletionRequest, config, defaultReasoning),
       storeRecord: false,
     };
   }
@@ -545,7 +660,7 @@ function buildChatCompletionsCompatibleRequest(
     const compatibleResponsesRequest = pickCompatibleResponsesFields(body);
     const normalized = normalizeResponsesRequest(compatibleResponsesRequest, {
       model: config.defaultModel,
-      reasoningEffort: config.defaultReasoningEffort,
+      reasoningEffort: defaultReasoning,
     });
     const historyMessages = resolveHistoryMessages(normalized.previousResponseId, store);
     const chatRequest = buildChatCompletionRequest(normalized, historyMessages);
@@ -582,14 +697,19 @@ function buildChatCompletionsCompatibleRequest(
   );
 }
 
-function applyChatCompletionDefaults(request: ChatCompletionRequest, config: AppConfig): ChatCompletionRequest {
+function applyChatCompletionDefaults(
+  request: ChatCompletionRequest,
+  config: AppConfig,
+  defaultReasoningEffort?: ReasoningEffort,
+): ChatCompletionRequest {
+  const reasoningDefault = defaultReasoningEffort ?? config.defaultReasoningEffort;
   return {
     ...request,
     model:
       typeof request.model === "string" && request.model.trim() !== ""
         ? request.model
         : config.defaultModel,
-    reasoning_effort: request.reasoning_effort ?? config.defaultReasoningEffort,
+    reasoning_effort: request.reasoning_effort ?? reasoningDefault,
   };
 }
 
