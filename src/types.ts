@@ -416,8 +416,13 @@ export interface ResponseObject {
   id: string;
   object: "response";
   created_at: number;
-  status: "completed";
-  error: null;
+  status: "completed" | "failed";
+  error: null | {
+    message: string;
+    type: string;
+    param: string | null;
+    code: string;
+  };
   incomplete_details: null;
   instructions: string | null;
   max_output_tokens: number | null;
@@ -464,7 +469,7 @@ export interface StoredResponseRecord {
 
 export interface ResponseStateStore {
   get(id: string): StoredResponseRecord | undefined;
-  set(record: StoredResponseRecord): void;
+  set(record: StoredResponseRecord): boolean;
   delete(id: string): void;
   gc(now?: number): void;
 }

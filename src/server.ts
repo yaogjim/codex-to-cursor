@@ -1,16 +1,32 @@
 import Fastify, { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { AppConfig } from "./config";
 import { errorPayload, ProxyError } from "./errors";
+import {
+  summarizeChatCompletionRequest,
+  summarizeChatCompletionResponse,
+  summarizeInboundRequestBody,
+} from "./logging";
 import { isProxyError, normalizeResponsesRequest } from "./normalize";
 import { OpenAiUpstreamClient } from "./openai";
 import { bridgeChatCompletionStream } from "./stream";
+import { TraceRequest, TraceWriter } from "./trace";
 import { ChatCompletionRequest, ReasoningEffort, ResponseStateStore, ServiceTier } from "./types";
 import { buildChatCompletionRequest, buildStoredRecord, translateChatCompletionResponse } from "./translate";
+import {
+  SseUsageCollector,
+  extractChatCompletionUsage,
+  extractResponseUsage,
+  logUsage,
+} from "./usage";
 
 export interface BuildAppOptions {
   config: AppConfig;
   store: ResponseStateStore;
   fetchImpl?: typeof fetch;
+}
+
+interface RuntimeBuildAppOptions extends BuildAppOptions {
+  traceWriter?: TraceWriter;
 }
 
 export function buildApp(options: BuildAppOptions): FastifyInstance {
@@ -54,23 +70,31 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
   const upstream = new OpenAiUpstreamClient({
     baseUrl: options.config.openAiBaseUrl,
     userAgent: options.config.upstreamUserAgent,
+    headerTimeoutMs: options.config.upstreamHeaderTimeoutMs,
     fetchImpl: options.fetchImpl,
     logger: app.log,
   });
+  const traceWriter = createTraceWriter(options.config, app.log);
 
   app.get("/healthz", async () => ({
     ok: true,
     wire_api: "responses",
-    upstream_base_url: options.config.openAiBaseUrl,
   }));
 
-  registerChatCompletionsRoute(app, options, upstream, "/v1");
-  registerChatCompletionsRoute(app, options, upstream, "/fast/v1", "priority");
-  registerTierEffortChatCompletionsRoutes(app, options, upstream);
+  const runtimeOptions: RuntimeBuildAppOptions = {
+    ...options,
+    traceWriter,
+  };
 
-  registerResponsesRoute(app, options, upstream, "/v1");
-  registerResponsesRoute(app, options, upstream, "/fast/v1", "priority");
-  registerTierEffortResponsesRoutes(app, options, upstream);
+  registerModelsRoutes(app, runtimeOptions);
+
+  registerChatCompletionsRoute(app, runtimeOptions, upstream, "/v1");
+  registerChatCompletionsRoute(app, runtimeOptions, upstream, "/fast/v1", "priority");
+  registerTierEffortChatCompletionsRoutes(app, runtimeOptions, upstream);
+
+  registerResponsesRoute(app, runtimeOptions, upstream, "/v1");
+  registerResponsesRoute(app, runtimeOptions, upstream, "/fast/v1", "priority");
+  registerTierEffortResponsesRoutes(app, runtimeOptions, upstream);
 
   app.setNotFoundHandler((request, reply) => {
     request.log.warn(
@@ -83,7 +107,7 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
     return reply.code(404).send({
       error: {
         message:
-          "unsupported route. this proxy exposes POST /v1/responses, POST /v1/chat/completions, POST /fast/v1/responses, POST /fast/v1/chat/completions, POST /{fast|default|normal}/<reasoning_effort>/v1/responses, POST /{fast|default|normal}/<reasoning_effort>/v1/chat/completions, and GET /healthz.",
+          "unsupported route. this proxy exposes GET /healthz, GET /v1/models, GET /models, POST /v1/responses, POST /v1/chat/completions, POST /fast/v1/responses, POST /fast/v1/chat/completions, POST /{fast|default|normal}/<reasoning_effort>/v1/responses, and POST /{fast|default|normal}/<reasoning_effort>/v1/chat/completions.",
         type: "invalid_request_error",
         param: null,
         code: "route_not_supported",
@@ -111,6 +135,89 @@ export function buildApp(options: BuildAppOptions): FastifyInstance {
 }
 
 const REASONING_EFFORTS = new Set<ReasoningEffort>(["none", "minimal", "low", "medium", "high", "xhigh"]);
+
+function registerModelsRoutes(app: FastifyInstance, options: RuntimeBuildAppOptions): void {
+  const handler = async (request: FastifyRequest, reply: FastifyReply) => {
+    requireValidatedAuthorization(request.headers.authorization, options.config.openAiApiKey);
+    return reply.code(200).send({
+      object: "list",
+      data: options.config.modelList.map((id) => ({
+        id,
+        object: "model",
+        created: 0,
+        owned_by: "codex-to-cursor",
+      })),
+    });
+  };
+
+  app.get("/models", handler);
+  app.get("/v1/models", handler);
+}
+
+function createTraceWriter(config: AppConfig, logger: FastifyBaseLogger): TraceWriter | undefined {
+  if (!config.traceDir) {
+    return undefined;
+  }
+  try {
+    const writer = TraceWriter.create({
+      dir: config.traceDir,
+      payloadMode: config.tracePayloadMode,
+      maxBytes: config.traceMaxBytes,
+      maxStreamEvents: config.traceMaxStreamEvents,
+    });
+    if (config.tracePayloadMode === "full") {
+      logger.warn(
+        {
+          traceDir: writer?.sessionDir,
+          tracePayloadMode: config.tracePayloadMode,
+        },
+        "trace full payload mode enabled; prompts, code, and tool outputs may be written to disk",
+      );
+    } else {
+      logger.info(
+        {
+          traceDir: writer?.sessionDir,
+          tracePayloadMode: config.tracePayloadMode,
+        },
+        "trace summary mode enabled",
+      );
+    }
+    return writer;
+  } catch (error) {
+    logger.warn({ err: error, traceDir: config.traceDir }, "failed to initialize trace writer; tracing disabled");
+    return undefined;
+  }
+}
+
+function startTrace(options: RuntimeBuildAppOptions, request: FastifyRequest): TraceRequest | undefined {
+  try {
+    return options.traceWriter?.start({
+      requestId: request.id,
+      method: request.method,
+      url: request.url,
+      headers: request.headers as Record<string, unknown>,
+    });
+  } catch (error) {
+    request.log.warn({ err: error }, "failed to start request trace");
+    return undefined;
+  }
+}
+
+function finishTrace(
+  request: FastifyRequest,
+  trace: TraceRequest | undefined,
+  status: string,
+  extra: Record<string, unknown> = {},
+): void {
+  if (!trace) {
+    return;
+  }
+  try {
+    trace.finish(status, extra);
+  } catch (error) {
+    request.log.warn({ err: error }, "failed to write request trace");
+  }
+}
 
 function parseRouteTierAndEffort(
   routeTier: string,
@@ -151,7 +258,7 @@ function parseRouteTierAndEffort(
 
 function registerTierEffortChatCompletionsRoutes(
   app: FastifyInstance,
-  options: BuildAppOptions,
+  options: RuntimeBuildAppOptions,
   upstream: OpenAiUpstreamClient,
 ): void {
   app.post("/:routeTier/:routeEffort/v1/chat/completions", async (request, reply) => {
@@ -171,7 +278,7 @@ function registerTierEffortChatCompletionsRoutes(
 
 function registerTierEffortResponsesRoutes(
   app: FastifyInstance,
-  options: BuildAppOptions,
+  options: RuntimeBuildAppOptions,
   upstream: OpenAiUpstreamClient,
 ): void {
   app.post("/:routeTier/:routeEffort/v1/responses", async (request, reply) => {
@@ -191,7 +298,7 @@ function registerTierEffortResponsesRoutes(
 
 function registerChatCompletionsRoute(
   app: FastifyInstance,
-  options: BuildAppOptions,
+  options: RuntimeBuildAppOptions,
   upstream: OpenAiUpstreamClient,
   prefix: "/v1" | "/fast/v1",
   forceServiceTier?: ServiceTier,
@@ -204,12 +311,15 @@ function registerChatCompletionsRoute(
 function handleChatCompletions(
   request: FastifyRequest,
   reply: FastifyReply,
-  options: BuildAppOptions,
+  options: RuntimeBuildAppOptions,
   upstream: OpenAiUpstreamClient,
   routeLabel: string,
   forceServiceTier: ServiceTier | undefined,
   routeDefaultReasoning: ReasoningEffort | undefined,
 ): Promise<FastifyReply> {
+  const started = Date.now();
+  const trace = startTrace(options, request);
+  trace?.recordInboundBody(request.body);
   return (async () => {
     try {
       if (!isRecord(request.body)) {
@@ -223,10 +333,11 @@ function handleChatCompletions(
         request.headers.authorization,
         options.config.openAiApiKey,
       );
+      const abort = createRequestAbortController(request, reply);
 
       request.log.info(
         {
-          requestBody: request.body,
+          requestBody: summarizeInboundRequestBody(request.body),
           hasAuthorizationHeader: true,
           forceServiceTier: forceServiceTier ?? null,
           routeDefaultReasoning: routeDefaultReasoning ?? null,
@@ -242,10 +353,10 @@ function handleChatCompletions(
         routeDefaultReasoning,
       );
       const upstreamRequest = applyForcedServiceTier(translatedRequest.chatRequest, forceServiceTier);
-      const upstreamResponse = await upstream.createChatCompletion(
-        upstreamRequest,
-        authorization,
-      );
+      trace?.recordUpstreamRequest(upstreamRequest);
+      const upstreamResponse = await upstream.createChatCompletion(upstreamRequest, authorization, {
+        signal: abort.signal,
+      });
 
       if (!upstreamResponse.ok) {
         request.log.warn(
@@ -254,22 +365,36 @@ function handleChatCompletions(
           },
           "upstream returned non-success status for chat completions passthrough",
         );
-        return relayUpstreamError(request, reply, upstreamResponse);
+        return relayUpstreamError(request, reply, upstreamResponse, options.config.upstreamNonStreamTimeoutMs, abort, {
+          routeLabel,
+          wireApi: "chat_completions",
+          started,
+          trace,
+        });
       }
 
       if ((request.body as { stream?: boolean }).stream === true) {
         request.log.info("starting chat completions passthrough stream");
-        return relayStreamingSuccess(reply, upstreamResponse);
+        return relayStreamingSuccess(request, reply, upstreamResponse, options.config.upstreamIdleTimeoutMs, abort, {
+          routeLabel,
+          wireApi: "chat_completions",
+          started,
+          trace,
+        });
       }
 
       if (translatedRequest.storeRecord) {
-        const chatResponse = await upstreamResponse.clone().json();
+        const chatResponse = JSON.parse(
+          await readResponseTextWithTimeout(upstreamResponse.clone(), options.config.upstreamNonStreamTimeoutMs, abort),
+        );
         const translated = translateChatCompletionResponse(
           translatedRequest.normalizedRequest!,
           chatResponse,
           translatedRequest.historyMessages ?? [],
         );
-        options.store.set(
+        storeResponseRecord(
+          request,
+          options,
           buildStoredRecord(
             translated.response.id,
             options.config.stateTtlSeconds,
@@ -279,7 +404,12 @@ function handleChatCompletions(
         );
       }
 
-      return relayJsonOrTextSuccess(reply, upstreamResponse);
+      return relayJsonOrTextSuccess(request, reply, upstreamResponse, options.config.upstreamNonStreamTimeoutMs, abort, {
+        routeLabel,
+        wireApi: "chat_completions",
+        started,
+        trace,
+      });
     } catch (error) {
       if (isProxyError(error)) {
         request.log.warn(
@@ -291,9 +421,18 @@ function handleChatCompletions(
           },
           "chat completions passthrough failed with handled proxy error",
         );
+        finishTrace(request, trace, "failed", {
+          httpStatus: error.statusCode,
+          code: error.code,
+          param: error.param,
+        });
         return reply.code(error.statusCode).send(errorPayload(error));
       }
       request.log.error({ err: error }, "unhandled chat completions passthrough error");
+      finishTrace(request, trace, "failed", {
+        httpStatus: 500,
+        code: "proxy_internal_error",
+      });
       return reply.code(500).send(
         errorPayload(
           new ProxyError(500, "unexpected proxy error", {
@@ -308,7 +447,7 @@ function handleChatCompletions(
 
 function registerResponsesRoute(
   app: FastifyInstance,
-  options: BuildAppOptions,
+  options: RuntimeBuildAppOptions,
   upstream: OpenAiUpstreamClient,
   prefix: "/v1" | "/fast/v1",
   forceServiceTier?: ServiceTier,
@@ -321,12 +460,15 @@ function registerResponsesRoute(
 function handleResponses(
   request: FastifyRequest,
   reply: FastifyReply,
-  options: BuildAppOptions,
+  options: RuntimeBuildAppOptions,
   upstream: OpenAiUpstreamClient,
   routeLabel: string,
   forceServiceTier: ServiceTier | undefined,
   routeDefaultReasoning: ReasoningEffort | undefined,
 ): Promise<FastifyReply> {
+  const started = Date.now();
+  const trace = startTrace(options, request);
+  trace?.recordInboundBody(request.body);
   return (async () => {
     try {
       options.store.gc();
@@ -334,10 +476,11 @@ function handleResponses(
         request.headers.authorization,
         options.config.openAiApiKey,
       );
+      const abort = createRequestAbortController(request, reply);
       const defaultReasoning = routeDefaultReasoning ?? options.config.defaultReasoningEffort;
       request.log.info(
         {
-          requestBody: request.body,
+          requestBody: summarizeInboundRequestBody(request.body),
           hasAuthorizationHeader: true,
           forceServiceTier: forceServiceTier ?? null,
           routeDefaultReasoning: routeDefaultReasoning ?? null,
@@ -349,13 +492,26 @@ function handleResponses(
         model: options.config.defaultModel,
         reasoningEffort: defaultReasoning,
       });
+      trace?.recordNormalized({
+        model: normalized.model,
+        stream: normalized.stream,
+        previousResponseId: normalized.previousResponseId,
+        hasInstructions: Boolean(normalized.instructions),
+        inputMessageCount: normalized.inputMessages.length,
+        toolCount: normalized.tools.length,
+        store: normalized.store,
+        maxOutputTokens: normalized.maxOutputTokens,
+        reasoningEffort: normalized.reasoningEffort,
+        forceServiceTier: forceServiceTier ?? null,
+      });
       request.log.debug(
         {
           normalized: {
             model: normalized.model,
             stream: normalized.stream,
             previousResponseId: normalized.previousResponseId,
-            instructions: normalized.instructions,
+            hasInstructions: Boolean(normalized.instructions),
+            instructionsLength: normalized.instructions?.length ?? 0,
             toolCount: normalized.tools.length,
             toolChoice: normalized.toolChoice,
             inputMessageCount: normalized.inputMessages.length,
@@ -381,16 +537,16 @@ function handleResponses(
         buildChatCompletionRequest(normalized, historyMessages),
         forceServiceTier,
       );
+      trace?.recordUpstreamRequest(chatRequest);
       request.log.debug(
         {
-          translatedChatRequest: chatRequest,
+          translatedChatRequest: summarizeChatCompletionRequest(chatRequest),
         },
         "translated request to chat completions payload",
       );
-      const upstreamResponse = await upstream.createChatCompletion(
-        chatRequest,
-        authorization,
-      );
+      const upstreamResponse = await upstream.createChatCompletion(chatRequest, authorization, {
+        signal: abort.signal,
+      });
 
       if (!upstreamResponse.ok) {
         request.log.warn(
@@ -399,7 +555,12 @@ function handleResponses(
           },
           "upstream returned non-success status",
         );
-        return relayUpstreamError(request, reply, upstreamResponse);
+        return relayUpstreamError(request, reply, upstreamResponse, options.config.upstreamNonStreamTimeoutMs, abort, {
+          routeLabel,
+          wireApi: "responses",
+          started,
+          trace,
+        });
       }
 
       if (normalized.stream) {
@@ -424,10 +585,20 @@ function handleResponses(
           },
           normalized,
           historyMessages,
+          idleTimeoutMs: options.config.upstreamIdleTimeoutMs,
+          abortSignal: abort.signal,
+          onUpstreamChunk(chunk): void {
+            trace?.recordStreamChunk({
+              direction: "upstream",
+              bytes: chunk.bytes,
+            });
+          },
         });
 
-        if (normalized.store) {
-          options.store.set(
+        if (normalized.store && !result.failed) {
+          storeResponseRecord(
+            request,
+            options,
             buildStoredRecord(result.response.id, options.config.stateTtlSeconds, result.historyMessages, true),
           );
         }
@@ -440,21 +611,53 @@ function handleResponses(
           },
           "completed streaming bridge",
         );
+        const usage = extractResponseUsage(result.response);
+        trace?.recordCursorResponse(200, result.response);
+        trace?.recordUsage(usage);
+        logUsage(request.log, {
+          route: routeLabel,
+          wireApi: "responses",
+          stream: true,
+          model: result.response.model,
+          statusCode: 200,
+          upstreamStatus: upstreamResponse.status,
+          elapsedMs: Date.now() - started,
+          responseId: result.response.id,
+          outputCount: result.response.output.length,
+          usage,
+        });
+        finishTrace(request, trace, result.failed ? "failed" : "completed", {
+          httpStatus: 200,
+          upstreamStatus: upstreamResponse.status,
+          responseId: result.response.id,
+        });
 
         return reply;
       }
 
-      const chatResponse = await upstreamResponse.json();
+      const upstreamText = await readResponseTextWithTimeout(
+        upstreamResponse,
+        options.config.upstreamNonStreamTimeoutMs,
+        abort,
+      );
+      const chatResponse = JSON.parse(upstreamText);
+      trace?.recordUpstreamResponse(
+        upstreamResponse.status,
+        upstreamResponse.headers.get("content-type") ?? "application/json",
+        chatResponse,
+      );
       request.log.debug(
         {
-          chatResponse,
+          chatResponse: summarizeChatCompletionResponse(chatResponse),
         },
         "received upstream non-streaming response body",
       );
       const result = translateChatCompletionResponse(normalized, chatResponse, historyMessages);
 
       if (normalized.store) {
-        options.store.set(
+        storeResponseRecord(
+          request,
+          options,
           buildStoredRecord(result.response.id, options.config.stateTtlSeconds, result.historyMessages, true),
         );
       }
@@ -467,6 +670,27 @@ function handleResponses(
         },
         "sending translated responses payload",
       );
+      const usage = extractResponseUsage(result.response);
+      trace?.recordCursorResponse(200, result.response);
+      trace?.recordUsage(usage);
+      logUsage(request.log, {
+        route: routeLabel,
+        wireApi: "responses",
+        stream: false,
+        model: result.response.model,
+        statusCode: 200,
+        upstreamStatus: upstreamResponse.status,
+        elapsedMs: Date.now() - started,
+        responseId: result.response.id,
+        outputCount: result.response.output.length,
+        usage,
+        byteCount: Buffer.byteLength(upstreamText),
+      });
+      finishTrace(request, trace, "completed", {
+        httpStatus: 200,
+        upstreamStatus: upstreamResponse.status,
+        responseId: result.response.id,
+      });
 
       return reply.code(200).send(result.response);
     } catch (error) {
@@ -480,9 +704,18 @@ function handleResponses(
           },
           "request failed with handled proxy error",
         );
+        finishTrace(request, trace, "failed", {
+          httpStatus: error.statusCode,
+          code: error.code,
+          param: error.param,
+        });
         return reply.code(error.statusCode).send(errorPayload(error));
       }
       request.log.error({ err: error }, "unhandled proxy error");
+      finishTrace(request, trace, "failed", {
+        httpStatus: 500,
+        code: "proxy_internal_error",
+      });
       return reply.code(500).send(
         errorPayload(
           new ProxyError(500, "unexpected proxy error", {
@@ -506,6 +739,22 @@ function applyForcedServiceTier(
     ...request,
     service_tier: forceServiceTier,
   };
+}
+
+function storeResponseRecord(
+  request: FastifyRequest,
+  options: RuntimeBuildAppOptions,
+  record: ReturnType<typeof buildStoredRecord>,
+): void {
+  if (!options.store.set(record)) {
+    request.log.warn(
+      {
+        responseId: record.id,
+        historyMessageCount: record.messages.length,
+      },
+      "skipped storing response history due to state store capacity",
+    );
+  }
 }
 
 function requireValidatedAuthorization(
@@ -559,23 +808,47 @@ async function relayUpstreamError(
   request: FastifyRequest,
   reply: FastifyReply,
   upstreamResponse: Response,
+  timeoutMs: number,
+  abort: RequestAbortController,
+  telemetry?: RelayTelemetry,
 ) {
   const contentType = upstreamResponse.headers.get("content-type") ?? "application/json";
-  const text = await upstreamResponse.text();
+  const text = await readResponseTextWithTimeout(upstreamResponse, timeoutMs, abort);
+  let parsedBody: unknown = undefined;
+  try {
+    parsedBody = JSON.parse(text);
+  } catch {
+    parsedBody = text;
+  }
+  telemetry?.trace?.recordUpstreamResponse(upstreamResponse.status, contentType, parsedBody);
+  logUsage(request.log, {
+    route: telemetry?.routeLabel ?? "unknown",
+    wireApi: telemetry?.wireApi ?? "chat_completions",
+    stream: false,
+    statusCode: upstreamResponse.status,
+    upstreamStatus: upstreamResponse.status,
+    elapsedMs: telemetry ? Date.now() - telemetry.started : 0,
+    byteCount: Buffer.byteLength(text),
+  });
+  finishTrace(request, telemetry?.trace, "upstream_error", {
+    httpStatus: upstreamResponse.status,
+    upstreamStatus: upstreamResponse.status,
+  });
   reply.code(upstreamResponse.status);
   reply.header("content-type", contentType);
   request.log.warn(
     {
       upstreamStatus: upstreamResponse.status,
       upstreamContentType: contentType,
-      upstreamBody: text,
+      upstreamBodyBytes: Buffer.byteLength(text),
     },
     "relaying upstream error response",
   );
 
-  try {
-    return reply.send(JSON.parse(text));
-  } catch {
+  if (isRecord(parsedBody)) {
+    return reply.send(parsedBody);
+  }
+  {
     return reply.send({
       error: {
         message: text || "upstream request failed",
@@ -587,20 +860,68 @@ async function relayUpstreamError(
   }
 }
 
-async function relayJsonOrTextSuccess(reply: FastifyReply, upstreamResponse: Response) {
+async function relayJsonOrTextSuccess(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  upstreamResponse: Response,
+  timeoutMs: number,
+  abort: RequestAbortController,
+  telemetry?: RelayTelemetry,
+) {
   const contentType = upstreamResponse.headers.get("content-type") ?? "application/json";
-  const text = await upstreamResponse.text();
+  const text = await readResponseTextWithTimeout(upstreamResponse, timeoutMs, abort);
   reply.code(upstreamResponse.status);
   reply.header("content-type", contentType);
 
   try {
-    return reply.send(JSON.parse(text));
+    const payload = JSON.parse(text);
+    const usage = extractChatCompletionUsage(payload);
+    telemetry?.trace?.recordUpstreamResponse(upstreamResponse.status, contentType, payload);
+    telemetry?.trace?.recordUsage(usage);
+    logUsage(request.log, {
+      route: telemetry?.routeLabel ?? "unknown",
+      wireApi: telemetry?.wireApi ?? "chat_completions",
+      stream: false,
+      model: typeof payload.model === "string" ? payload.model : undefined,
+      statusCode: upstreamResponse.status,
+      upstreamStatus: upstreamResponse.status,
+      elapsedMs: telemetry ? Date.now() - telemetry.started : 0,
+      byteCount: Buffer.byteLength(text),
+      usage,
+    });
+    finishTrace(request, telemetry?.trace, "completed", {
+      httpStatus: upstreamResponse.status,
+      upstreamStatus: upstreamResponse.status,
+    });
+    return reply.send(payload);
   } catch {
+    telemetry?.trace?.recordUpstreamResponse(upstreamResponse.status, contentType, text);
+    logUsage(request.log, {
+      route: telemetry?.routeLabel ?? "unknown",
+      wireApi: telemetry?.wireApi ?? "chat_completions",
+      stream: false,
+      statusCode: upstreamResponse.status,
+      upstreamStatus: upstreamResponse.status,
+      elapsedMs: telemetry ? Date.now() - telemetry.started : 0,
+      byteCount: Buffer.byteLength(text),
+      usageParseErrorCount: 1,
+    });
+    finishTrace(request, telemetry?.trace, "completed", {
+      httpStatus: upstreamResponse.status,
+      upstreamStatus: upstreamResponse.status,
+    });
     return reply.send(text);
   }
 }
 
-async function relayStreamingSuccess(reply: FastifyReply, upstreamResponse: Response) {
+async function relayStreamingSuccess(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  upstreamResponse: Response,
+  idleTimeoutMs: number,
+  abort: RequestAbortController,
+  telemetry?: RelayTelemetry,
+) {
   reply.hijack();
   reply.raw.writeHead(upstreamResponse.status, {
     "content-type": upstreamResponse.headers.get("content-type") ?? "text/event-stream; charset=utf-8",
@@ -615,18 +936,185 @@ async function relayStreamingSuccess(reply: FastifyReply, upstreamResponse: Resp
   }
 
   const reader = body.getReader();
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) {
-      break;
+  const decoder = new TextDecoder();
+  const usageCollector = new SseUsageCollector();
+  try {
+    while (true) {
+      const { value, done } = await readReaderWithIdleTimeout(reader, idleTimeoutMs, abort.signal);
+      if (done) {
+        break;
+      }
+      if (value) {
+        const chunk = Buffer.from(value);
+        usageCollector.addBytes(chunk.byteLength);
+        usageCollector.ingestText(decoder.decode(value, { stream: true }));
+        telemetry?.trace?.recordStreamChunk({
+          direction: "upstream",
+          bytes: chunk.byteLength,
+        });
+        reply.raw.write(chunk);
+      }
     }
-    if (value) {
-      reply.raw.write(Buffer.from(value));
-    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  } finally {
+    abort.cleanup();
   }
 
   reply.raw.end();
+  logUsage(request.log, {
+    route: telemetry?.routeLabel ?? "unknown",
+    wireApi: telemetry?.wireApi ?? "chat_completions",
+    stream: true,
+    statusCode: upstreamResponse.status,
+    upstreamStatus: upstreamResponse.status,
+    elapsedMs: telemetry ? Date.now() - telemetry.started : 0,
+    byteCount: usageCollector.byteCount,
+    chunkCount: usageCollector.chunkCount,
+    usage: usageCollector.usage,
+    usageParseErrorCount: usageCollector.parseErrorCount,
+  });
+  telemetry?.trace?.recordUsage(usageCollector.usage);
+  finishTrace(request, telemetry?.trace, "completed", {
+    httpStatus: upstreamResponse.status,
+    upstreamStatus: upstreamResponse.status,
+  });
   return reply;
+}
+
+interface RelayTelemetry {
+  routeLabel: string;
+  wireApi: "responses" | "chat_completions";
+  started: number;
+  trace?: TraceRequest;
+}
+
+interface RequestAbortController {
+  signal: AbortSignal;
+  cleanup(): void;
+  abortForTimeout(): void;
+}
+
+function createRequestAbortController(
+  request: FastifyRequest,
+  reply: FastifyReply,
+): RequestAbortController {
+  const controller = new AbortController();
+  const abortFromClient = () => {
+    if (!controller.signal.aborted) {
+      controller.abort(new Error("client closed request"));
+    }
+  };
+  request.raw.once("aborted", abortFromClient);
+  reply.raw.once("close", abortFromClient);
+  return {
+    signal: controller.signal,
+    cleanup() {
+      request.raw.off("aborted", abortFromClient);
+      reply.raw.off("close", abortFromClient);
+    },
+    abortForTimeout() {
+      if (!controller.signal.aborted) {
+        controller.abort(new Error("upstream response timeout"));
+      }
+    },
+  };
+}
+
+async function readResponseTextWithTimeout(
+  response: Response,
+  timeoutMs: number,
+  abort: RequestAbortController,
+): Promise<string> {
+  let timedOut = false;
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      abort.abortForTimeout();
+      response.body?.cancel().catch(() => undefined);
+      reject(
+        new ProxyError(504, "upstream response timed out while reading body", {
+          type: "server_error",
+          code: "upstream_timeout",
+        }),
+      );
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([response.text(), timeout]);
+  } catch (error) {
+    if (timedOut) {
+      throw error;
+    }
+    if (abort.signal.aborted) {
+      throw new ProxyError(499, "client closed request before upstream completed", {
+        type: "server_error",
+        code: "client_closed_request",
+      });
+    }
+    throw error;
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+    abort.cleanup();
+  }
+}
+
+function readReaderWithIdleTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  idleTimeoutMs: number,
+  signal: AbortSignal,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (signal.aborted) {
+    return Promise.reject(
+      new ProxyError(499, "client closed request before upstream stream completed", {
+        type: "server_error",
+        code: "client_closed_request",
+      }),
+    );
+  }
+
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(
+        new ProxyError(499, "client closed request before upstream stream completed", {
+          type: "server_error",
+          code: "client_closed_request",
+        }),
+      );
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reader.cancel().catch(() => undefined);
+      reject(
+        new ProxyError(504, "upstream stream timed out while waiting for data", {
+          type: "server_error",
+          code: "upstream_timeout",
+        }),
+      );
+    }, idleTimeoutMs);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+    reader.read().then(
+      (result) => {
+        cleanup();
+        resolve(result);
+      },
+      (error) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -674,8 +1162,8 @@ function buildChatCompletionsCompatibleRequest(
     }
     logger.debug(
       {
-        compatibleResponsesRequest,
-        translatedChatRequest: chatRequest,
+        compatibleResponsesRequest: summarizeInboundRequestBody(compatibleResponsesRequest),
+        translatedChatRequest: summarizeChatCompletionRequest(chatRequest),
       },
       "translated responses-style chat/completions request",
     );

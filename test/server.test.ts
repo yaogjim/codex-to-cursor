@@ -32,8 +32,19 @@ function createConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     defaultModel: "gpt-5.4",
     defaultReasoningEffort: "xhigh",
     stateTtlSeconds: 86400,
+    stateMaxRecords: 500,
+    stateMaxBytes: 64 * 1024 * 1024,
+    stateMaxRecordBytes: 4 * 1024 * 1024,
     bodyLimitBytes: 20 * 1024 * 1024,
+    upstreamHeaderTimeoutMs: 60_000,
+    upstreamIdleTimeoutMs: 120_000,
+    upstreamNonStreamTimeoutMs: 600_000,
     upstreamUserAgent: DEFAULT_UPSTREAM_USER_AGENT,
+    modelList: ["gpt-5.4"],
+    traceDir: undefined,
+    tracePayloadMode: "summary",
+    traceMaxBytes: 1024 * 1024,
+    traceMaxStreamEvents: 100,
     logLevel: "silent",
     ...overrides,
   };
@@ -58,6 +69,122 @@ test("loadConfig requires OPENAI_API_KEY", () => {
     () => loadConfig({ PORT: "3060" } as NodeJS.ProcessEnv),
     /OPENAI_API_KEY must be configured and non-empty/,
   );
+});
+
+test("healthz does not expose upstream base url", async () => {
+  const app = buildTestApp(async () => new Response("{}"));
+
+  const response = await app.inject({
+    method: "GET",
+    url: "/healthz",
+  });
+
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.json(), {
+    ok: true,
+    wire_api: "responses",
+  });
+
+  await app.close();
+});
+
+test("models endpoint requires authorization", async () => {
+  const app = buildTestApp(async () => new Response("{}"));
+
+  const response = await app.inject({
+    method: "GET",
+    url: "/v1/models",
+  });
+
+  assert.equal(response.statusCode, 401);
+  assert.equal(response.json().error.code, "missing_api_key");
+
+  await app.close();
+});
+
+test("models endpoint returns configured model list", async () => {
+  const app = buildTestApp(async () => new Response("{}"), {
+    modelList: ["gpt-5.4", "deepseek-v4-pro"],
+  });
+
+  const response = await app.inject({
+    method: "GET",
+    url: "/v1/models",
+    headers: withAuthorization(),
+  });
+
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.json(), {
+    object: "list",
+    data: [
+      {
+        id: "gpt-5.4",
+        object: "model",
+        created: 0,
+        owned_by: "codex-to-cursor",
+      },
+      {
+        id: "deepseek-v4-pro",
+        object: "model",
+        created: 0,
+        owned_by: "codex-to-cursor",
+      },
+    ],
+  });
+
+  await app.close();
+});
+
+test("root models endpoint mirrors /v1/models", async () => {
+  const app = buildTestApp(async () => new Response("{}"), {
+    modelList: ["gpt-5.4", "qwen3-coder"],
+  });
+
+  const response = await app.inject({
+    method: "GET",
+    url: "/models",
+    headers: withAuthorization(),
+  });
+
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(
+    response.json().data.map((model: { id: string }) => model.id),
+    ["gpt-5.4", "qwen3-coder"],
+  );
+
+  await app.close();
+});
+
+test("non-streaming responses return upstream timeout when response body stalls", { timeout: 500 }, async () => {
+  const fetchImpl: typeof fetch = async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start() {
+        // Intentionally never enqueue or close.
+      },
+    });
+    return new Response(stream, {
+      headers: {
+        "content-type": "application/json",
+      },
+    });
+  };
+  const app = buildTestApp(fetchImpl, {
+    upstreamNonStreamTimeoutMs: 10,
+  });
+
+  const response = await app.inject({
+    method: "POST",
+    url: "/v1/responses",
+    headers: withAuthorization(),
+    payload: {
+      input: "hello",
+    },
+  });
+
+  assert.equal(response.statusCode, 504);
+  assert.equal(response.json().error.code, "upstream_timeout");
+
+  await app.close();
 });
 
 test("applies default model and xhigh reasoning for /v1/responses with valid authorization", async () => {

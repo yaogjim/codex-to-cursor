@@ -5,7 +5,11 @@ import { MemoryResponseStateStore } from "./store";
 async function main(): Promise<void> {
   loadEnvFile();
   const config = loadConfig();
-  const store = new MemoryResponseStateStore();
+  const store = new MemoryResponseStateStore({
+    maxRecords: config.stateMaxRecords,
+    maxBytes: config.stateMaxBytes,
+    maxRecordBytes: config.stateMaxRecordBytes,
+  });
   const app = buildApp({
     config,
     store,
@@ -24,10 +28,8 @@ async function main(): Promise<void> {
   app.log.info(
     {
       port: config.port,
-      upstreamBaseUrl: config.openAiBaseUrl,
       hasConfiguredApiKey: Boolean(config.openAiApiKey),
       bodyLimitBytes: config.bodyLimitBytes,
-      upstreamUserAgent: config.upstreamUserAgent,
     },
     "responses proxy listening",
   );

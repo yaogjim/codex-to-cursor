@@ -42,7 +42,6 @@ async function start() {
               text: [
                 `imagePath: ${resolvedPath}`,
                 `model: ${model || DEFAULT_MODEL}`,
-                `endpoint: ${requestUrl}`,
                 "",
                 result,
               ].join("\n"),
