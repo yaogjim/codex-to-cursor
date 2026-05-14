@@ -53,6 +53,7 @@ export interface StreamWriter {
 export interface StreamBridgeResult {
   response: ResponseObject;
   historyMessages: ChatMessage[];
+  failed?: boolean;
 }
 
 export async function bridgeChatCompletionStream(options: {
@@ -61,6 +62,9 @@ export async function bridgeChatCompletionStream(options: {
   normalized: NormalizedResponsesRequest;
   historyMessages: ChatMessage[];
   responseId?: string;
+  idleTimeoutMs?: number;
+  abortSignal?: AbortSignal;
+  onUpstreamChunk?: (chunk: { bytes: number }) => void;
 }): Promise<StreamBridgeResult> {
   const responseId = options.responseId ?? createId("resp");
   const aggregate: StreamAggregate = {
@@ -98,38 +102,249 @@ export async function bridgeChatCompletionStream(options: {
   const decoder = new TextDecoder();
   let buffer = "";
 
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) {
-      break;
-    }
-    buffer += decoder.decode(value, { stream: true });
-    const parsed = extractSseEvents(buffer);
-    buffer = parsed.remainder;
-    for (const event of parsed.events) {
-      if (event.data === "[DONE]") {
-        return finalizeStream(
-          options.writer,
-          aggregate,
-          options.normalized,
-          options.historyMessages,
-        );
+  try {
+    while (true) {
+      const { value, done } = await readWithIdleTimeout(
+        reader,
+        options.idleTimeoutMs,
+        options.abortSignal,
+      );
+      if (done) {
+        break;
       }
-      if (!event.data) {
-        continue;
+      if (value) {
+        options.onUpstreamChunk?.({ bytes: value.byteLength });
       }
-      processChunk(options.writer, aggregate, JSON.parse(event.data) as ChatCompletionChunk);
+      buffer += decoder.decode(value, { stream: true });
+      const parsed = extractSseEvents(buffer);
+      buffer = parsed.remainder;
+      for (const event of parsed.events) {
+        if (event.data === "[DONE]") {
+          return finalizeStream(
+            options.writer,
+            aggregate,
+            options.normalized,
+            options.historyMessages,
+          );
+        }
+        if (!event.data) {
+          continue;
+        }
+        const parsedEvent = parseStreamEvent(event);
+        if (parsedEvent.failure) {
+          return failStream(
+            options.writer,
+            aggregate,
+            options.normalized,
+            parsedEvent.failure.code,
+            parsedEvent.failure.message,
+          );
+        }
+        processChunk(options.writer, aggregate, parsedEvent.chunk);
+      }
     }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    return failStream(
+      options.writer,
+      aggregate,
+      options.normalized,
+      "upstream_stream_error",
+      error instanceof Error ? error.message : "upstream stream failed",
+    );
   }
 
   if (buffer.trim()) {
-    const trailing = parseSseEvent(buffer);
-    if (trailing?.data && trailing.data !== "[DONE]") {
-      processChunk(options.writer, aggregate, JSON.parse(trailing.data) as ChatCompletionChunk);
+    try {
+      const trailing = parseSseEvent(buffer);
+      if (trailing?.data && trailing.data !== "[DONE]") {
+        const parsedEvent = parseStreamEvent(trailing);
+        if (parsedEvent.failure) {
+          return failStream(
+            options.writer,
+            aggregate,
+            options.normalized,
+            parsedEvent.failure.code,
+            parsedEvent.failure.message,
+          );
+        }
+        processChunk(options.writer, aggregate, parsedEvent.chunk);
+      }
+    } catch (error) {
+      return failStream(
+        options.writer,
+        aggregate,
+        options.normalized,
+        "upstream_stream_error",
+        error instanceof Error ? error.message : "upstream stream failed",
+      );
     }
   }
 
   return finalizeStream(options.writer, aggregate, options.normalized, options.historyMessages);
+}
+
+function parseStreamEvent(event: { event?: string; data: string }): {
+  chunk: ChatCompletionChunk;
+  failure?: never;
+} | {
+  chunk?: never;
+  failure: { code: string; message: string };
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(event.data);
+  } catch (error) {
+    return {
+      failure: {
+        code: "upstream_stream_error",
+        message: error instanceof Error ? error.message : "upstream stream contained non-JSON data",
+      },
+    };
+  }
+
+  const upstreamError = extractUpstreamError(parsed);
+  if (event.event === "error" || upstreamError) {
+    return {
+      failure: {
+        code: upstreamError?.code ?? "upstream_stream_error",
+        message: upstreamError?.message ?? "upstream stream returned an error event",
+      },
+    };
+  }
+
+  return {
+    chunk: parsed as ChatCompletionChunk,
+  };
+}
+
+function extractUpstreamError(value: unknown): { code?: string; message: string } | undefined {
+  if (!isRecord(value) || !isRecord(value.error)) {
+    return undefined;
+  }
+  const message = typeof value.error.message === "string" ? value.error.message : "upstream stream error";
+  const code = typeof value.error.code === "string" ? value.error.code : undefined;
+  return {
+    code,
+    message,
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function failStream(
+  writer: StreamWriter,
+  aggregate: StreamAggregate,
+  normalized: NormalizedResponsesRequest,
+  code: string,
+  message: string,
+): StreamBridgeResult {
+  const response: ResponseObject = {
+    id: aggregate.responseId,
+    object: "response",
+    created_at: aggregate.createdAt,
+    status: "failed",
+    error: {
+      message,
+      type: "server_error",
+      param: null,
+      code,
+    },
+    incomplete_details: null,
+    instructions: normalized.instructions,
+    max_output_tokens: normalized.maxOutputTokens ?? null,
+    model: aggregate.model,
+    output: [],
+    parallel_tool_calls: normalized.parallelToolCalls,
+    previous_response_id: normalized.previousResponseId,
+    reasoning: {
+      effort: normalized.reasoningEffort ?? null,
+      summary: null,
+    },
+    store: normalized.store,
+    temperature: normalized.temperature ?? 1,
+    text: {
+      format: normalized.textFormat,
+      verbosity: normalized.verbosity,
+    },
+    tool_choice: normalized.toolChoice,
+    tools: normalized.tools,
+    top_p: normalized.topP ?? 1,
+    truncation: "disabled",
+    usage: {
+      input_tokens: aggregate.usage.promptTokens,
+      input_tokens_details: {
+        cached_tokens: aggregate.usage.cachedTokens,
+      },
+      output_tokens: aggregate.usage.completionTokens,
+      output_tokens_details: {
+        reasoning_tokens: aggregate.usage.reasoningTokens,
+      },
+      total_tokens: aggregate.usage.totalTokens,
+    },
+    metadata: normalized.metadata,
+    safety_identifier: normalized.safetyIdentifier,
+  };
+
+  writeEvent(writer, aggregate, "response.failed", {
+    response,
+  });
+  writer.write("data: [DONE]\n\n");
+  writer.end();
+
+  return {
+    response,
+    historyMessages: aggregate.message
+      ? [...normalized.inputMessages, buildAssistantHistoryMessage(aggregate)]
+      : normalized.inputMessages,
+    failed: true,
+  };
+}
+
+function readWithIdleTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  idleTimeoutMs?: number,
+  abortSignal?: AbortSignal,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (!idleTimeoutMs && !abortSignal) {
+    return reader.read();
+  }
+  if (abortSignal?.aborted) {
+    return Promise.reject(new Error("client closed request"));
+  }
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+      }
+      abortSignal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new Error("client closed request"));
+    };
+    const timer = idleTimeoutMs
+      ? setTimeout(() => {
+          cleanup();
+          reader.cancel().catch(() => undefined);
+          reject(new Error("upstream stream timed out while waiting for data"));
+        }, idleTimeoutMs)
+      : undefined;
+    timer?.unref?.();
+    abortSignal?.addEventListener("abort", onAbort, { once: true });
+    reader.read().then(
+      (result) => {
+        cleanup();
+        resolve(result);
+      },
+      (error) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
 }
 
 function processChunk(

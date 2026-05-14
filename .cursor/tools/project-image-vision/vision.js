@@ -8,6 +8,10 @@ const DEFAULT_PROMPT =
 const DEFAULT_API_KEY = process.env.OPENAI_API_KEY || "";
 const DEFAULT_TEMPERATURE = Number(process.env.OPENAI_TEMPERATURE || 0.2);
 const DEFAULT_MAX_TOKENS = Number(process.env.OPENAI_MAX_TOKENS || 1024);
+const DEFAULT_MAX_IMAGE_BYTES = parsePositiveInteger(
+  process.env.MAX_IMAGE_BYTES,
+  10 * 1024 * 1024
+);
 
 function printUsage() {
   console.log("Usage: node vision.js <image-path> [prompt]");
@@ -34,6 +38,43 @@ function getMimeType(filePath) {
   };
 
   return mimeTypes[ext] || "application/octet-stream";
+}
+
+function detectMimeType(buffer) {
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    buffer.length >= 12 &&
+    buffer.slice(0, 4).toString("ascii") === "RIFF" &&
+    buffer.slice(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  if (
+    buffer.length >= 6 &&
+    (buffer.slice(0, 6).toString("ascii") === "GIF87a" ||
+      buffer.slice(0, 6).toString("ascii") === "GIF89a")
+  ) {
+    return "image/gif";
+  }
+  if (buffer.length >= 2 && buffer[0] === 0x42 && buffer[1] === 0x4d) {
+    return "image/bmp";
+  }
+  return null;
 }
 
 function extractText(data, fallbackText) {
@@ -93,16 +134,57 @@ function validateApiKey(apiKey) {
   }
 }
 
-function resolveImagePath(imagePath, cwd = process.cwd()) {
-  const resolvedPath = path.resolve(cwd, imagePath);
+function parsePositiveInteger(value, fallback) {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return fallback;
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Error("MAX_IMAGE_BYTES must be a positive integer");
+  }
+  return parsed;
+}
 
-  if (!fs.existsSync(resolvedPath)) {
-    throw new Error(`Image not found: ${resolvedPath}`);
+function assertInsideWorkspace(resolvedPath, workspaceRoot) {
+  if (resolvedPath !== workspaceRoot && !resolvedPath.startsWith(workspaceRoot + path.sep)) {
+    throw new Error(`Image path is outside WORKSPACE_ROOT: ${resolvedPath}`);
+  }
+}
+
+function resolveImagePath(imagePath, cwd = process.cwd(), options = {}) {
+  const workspaceRoot = fs.realpathSync(options.workspaceRoot || cwd);
+  const candidatePath = path.isAbsolute(imagePath)
+    ? imagePath
+    : path.resolve(workspaceRoot, imagePath);
+
+  if (!fs.existsSync(candidatePath)) {
+    throw new Error(`Image not found: ${candidatePath}`);
   }
 
-  const mimeType = getMimeType(resolvedPath);
-  if (!mimeType.startsWith("image/")) {
-    throw new Error(`Unsupported image type: ${path.extname(resolvedPath) || "unknown"}`);
+  const resolvedPath = fs.realpathSync(candidatePath);
+  assertInsideWorkspace(resolvedPath, workspaceRoot);
+
+  const stat = fs.statSync(resolvedPath);
+  if (!stat.isFile()) {
+    throw new Error(`Image path is not a file: ${resolvedPath}`);
+  }
+
+  const maxBytes = options.maxBytes || DEFAULT_MAX_IMAGE_BYTES;
+  if (stat.size > maxBytes) {
+    throw new Error(`Image exceeds maximum size: ${stat.size} bytes > ${maxBytes} bytes`);
+  }
+
+  const header = fs.readFileSync(resolvedPath, { flag: "r" }).subarray(0, 32);
+  const mimeType = detectMimeType(header);
+  if (!mimeType) {
+    throw new Error(`File is not a supported image: ${resolvedPath}`);
+  }
+
+  const extensionMimeType = getMimeType(resolvedPath);
+  if (extensionMimeType !== "application/octet-stream" && extensionMimeType !== mimeType) {
+    throw new Error(
+      `Image extension does not match file contents: ${extensionMimeType} vs ${mimeType}`
+    );
   }
 
   return { resolvedPath, mimeType };
@@ -125,7 +207,10 @@ async function analyzeImage({
   validateApiKey(apiKey);
 
   const requestUrl = buildRequestUrl(baseUrl);
-  const { resolvedPath, mimeType } = resolveImagePath(imagePath, cwd);
+  const { resolvedPath, mimeType } = resolveImagePath(imagePath, cwd, {
+    workspaceRoot: cwd,
+    maxBytes: DEFAULT_MAX_IMAGE_BYTES,
+  });
   const imageBase64 = fs.readFileSync(resolvedPath).toString("base64");
   const imageDataUrl = `data:${mimeType};base64,${imageBase64}`;
 
@@ -211,6 +296,7 @@ if (require.main === module) {
 module.exports = {
   analyzeImage,
   buildRequestUrl,
+  detectMimeType,
   DEFAULT_MODEL,
   DEFAULT_PROMPT,
   extractText,
